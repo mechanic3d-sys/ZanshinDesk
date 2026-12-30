@@ -1,0 +1,61 @@
+name: backend
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Public test-only values for the ephemeral CI PostgreSQL service.
+      # Production secrets (YANDEX_CLIENT_SECRET, GITHUB_CLIENT_SECRET, SMTP_PASSWORD,
+      # JWT_SECRET, PAIRING_CODE_PEPPER, real OAuth client IDs) are NEVER stored here,
+      # in repository Variables or in logs: they belong only in GitHub Secrets for
+      # deployment and in the deployment platform's secret store.
+      # All 0.6.0 provider tests (Yandex/GitHub OAuth, SMTP, email OTP, linking,
+      # migration) run against local mock servers and never need real credentials.
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      JWT_SECRET: ci-only-jwt-secret-0123456789-0123456789-abcdef
+      PAIRING_CODE_PEPPER: ci-only-pepper-0123456789
+      GOOGLE_CLIENT_ID: ci-only.apps.googleusercontent.com
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            backend -> target
+            host -> target
+      - name: Check formatting (backend)
+        working-directory: backend
+        run: cargo fmt --all -- --check
+      - name: Check backend
+        working-directory: backend
+        run: cargo check --all-targets --locked
+      - name: Test backend
+        working-directory: backend
+        run: cargo test --locked
+      - name: Check formatting (test host CLI)
+        working-directory: host
+        run: cargo fmt --all -- --check
+      - name: Check test host CLI
+        working-directory: host
+        run: cargo check --locked

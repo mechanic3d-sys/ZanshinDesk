@@ -1,0 +1,22 @@
+# Secrets / local configuration
+backend/.env
+.env
+host-token.json
+*.pem
+*.key
+
+# Rust
+backend/target/
+host/target/
+
+# Android / Gradle
+source/ZanshinDesk/.gradle/
+source/ZanshinDesk/.kotlin/
+source/ZanshinDesk/local.properties
+source/ZanshinDesk/**/build/
+source/ZanshinDesk/.idea/
+*.iml
+
+# Misc
+.DS_Store
+Thumbs.db
