@@ -1,4 +1,4 @@
-# ZanshinDesk Backend 0.6.1
+# ZanshinDesk Backend 0.7.0
 
 Rust/Axum/PostgreSQL backend ZanshinDesk: единый аккаунт, вход через Яндекс ID, GitHub,
 одноразовый код на email и совместимый Google Sign-In, привязка компьютеров и статус
@@ -43,10 +43,16 @@ curl http://127.0.0.1:8080/api/v1/auth/providers
 
 - `migrations/20261229000001_init.sql` — схема 0.5.0;
 - `migrations/20261230000001_multi_provider_auth.sql` — аддитивная миграция 0.6.0
-  (`auth_identities`, `auth_oauth_flows`, `email_auth_challenges`, backfill Google-пользователей).
+  (`auth_identities`, `auth_oauth_flows`, `email_auth_challenges`, backfill Google-пользователей);
+- `migrations/20261231000001_github_profile.sql` — аддитивная миграция 0.7.0
+  (`users.github_login`, `auth_oauth_flows.result_provider_login`, `refresh_tokens.auth_provider`).
+  В ответах `UserDto` появились `githubUsername` (GitHub login, только для GitHub) и
+  `authProvider` — способ входа текущей сессии (`github` / `yandex` / `email` / `google`),
+  который возвращает в том числе `GET /api/v1/auth/me`.
 
-Обновление с 0.5.0: заменить бинарник/образ и перезапустить backend; существующие
-пользователи, компьютеры, pairing-коды и refresh-сессии сохраняются.
+Обновление с 0.5.0/0.6.x: заменить бинарник/образ и перезапустить backend; существующие
+пользователи, компьютеры, pairing-коды и refresh-сессии сохраняются. Для legacy refresh-токенов
+`authProvider` определяется по первой привязанной identity.
 
 ## Проверка и тесты
 

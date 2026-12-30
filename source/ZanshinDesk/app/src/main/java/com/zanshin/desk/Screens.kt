@@ -38,20 +38,53 @@ fun AccountScreen(vm: MainViewModel) {
     val unlinkDialog by vm.unlinkDialog.collectAsStateWithLifecycle()
     val user = auth.user
 
-    Box(Modifier.fillMaxWidth(), Alignment.Center) { Avatar(96.dp) }
+    Box(Modifier.fillMaxWidth(), Alignment.Center) { Avatar(96.dp, user) }
     GlassCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), Arrangement.spacedBy(6.dp)) {
             Text(
-                user?.name?.takeIf { it.isNotBlank() } ?: if (user != null) "Аккаунт ZanshinDesk" else "Вы не вошли",
+                if (user != null) profileDisplayName(user) ?: "Аккаунт ZanshinDesk" else "Вы не вошли",
                 color = Color.White,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            Text(
-                user?.let { it.email.ifBlank { "Почта не указана" } }
-                    ?: "Один аккаунт для всех ваших компьютеров",
-                color = Muted
-            )
+            if (user != null) {
+                githubHandle(user)?.let { handle ->
+                    Text(
+                        handle,
+                        color = Color(0xFFB0C6FF),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                Text(
+                    user.email.ifBlank { "Почта не указана" },
+                    color = Muted
+                )
+                // Источник входа берётся из сессии (authProvider), а не из
+                // привязанных способов: привязанный GitHub не делает сессию
+                // GitHub-сессией и не показывает бейдж на аватаре.
+                authSource(user)?.let { source ->
+                    Row(
+                        Modifier.padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Вход через", color = Muted, fontSize = 13.sp)
+                        ProviderBadge(source, 20.dp)
+                        Text(
+                            providerTitle(source),
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    "Один аккаунт для всех ваших компьютеров",
+                    color = Muted
+                )
+            }
         }
     }
 

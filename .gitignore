@@ -8,6 +8,9 @@ host-token.json
 # Rust
 backend/target/
 host/target/
+host/desktop/core/target/
+host/desktop/src-tauri/target/
+host/desktop/src-tauri/gen/
 
 # Android / Gradle
 source/ZanshinDesk/.gradle/

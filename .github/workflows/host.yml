@@ -1,0 +1,56 @@
+name: host
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            host/desktop/core -> target
+            host/desktop/src-tauri -> target
+
+      - name: Check formatting (host core)
+        working-directory: host/desktop/core
+        run: cargo fmt --check
+
+      - name: Test host core
+        working-directory: host/desktop/core
+        run: cargo test --locked
+
+      - name: Check formatting (Tauri shell)
+        working-directory: host/desktop/src-tauri
+        run: cargo fmt --check
+
+      - name: Check Tauri shell
+        working-directory: host/desktop/src-tauri
+        run: cargo check --locked
+
+      - name: Test Tauri shell
+        working-directory: host/desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Build Windows Host and NSIS installer
+        working-directory: host/desktop/src-tauri
+        run: npx --yes @tauri-apps/cli@2 build
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZanshinDesk-Host-windows
+          path: |
+            host/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            host/desktop/src-tauri/target/release/zanshindesk-host.exe
+          if-no-files-found: error

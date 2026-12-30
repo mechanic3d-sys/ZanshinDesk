@@ -67,7 +67,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    tracing::info!(%bind_addr, "ZanshinDesk backend 0.6.1 is listening");
+    tracing::info!(%bind_addr, "ZanshinDesk backend 0.7.0 is listening");
 
     let app = build_router(state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

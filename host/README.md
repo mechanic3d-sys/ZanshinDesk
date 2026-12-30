@@ -1,6 +1,63 @@
-# ZanshinDesk Test Host (диагностический клиент)
+# ZanshinDesk Host для Windows 0.7.0
 
-> **Это НЕ готовый Windows Host и НЕ средство удалённого доступа.**
+Production-приложение для Windows (Rust + Tauri 2, WebView2) в `host/desktop/`:
+привязка компьютера к аккаунту ZanshinDesk по одноразовому коду, отображение имени
+компьютера и статуса «в сети», heartbeat через существующий WebSocket, переподключение
+и отвязка. Сессия (адрес сервера, host-токен, ID и имя компьютера) хранится только в
+**Windows Credential Manager** (через crate `keyring`, Windows native backend), не в
+открытых файлах; токены не пишутся в логи. Удалённого доступа к экрану, ввода, передачи
+файлов и других функций 0.7.0 нет.
+
+## Состав
+
+- `desktop/core/` — библиотека `zanshin-host-core`: протокол backend
+  (`/api/v1/hosts/register`, `/api/v1/host/me`, `/api/v1/host/heartbeat`,
+  `/api/v1/host/disconnect`, `/api/v1/host/ws`), HTTP/WS клиент, конечный автомат
+  присутствия и хранилище сессии. 28 unit/integration-тестов, включая реальный
+  WebSocket против локального mock-backend и roundtrip в Windows Credential Manager.
+- `desktop/src-tauri/` — Tauri 2-оболочка: команды `get_status`, `pair`, `unpair`,
+  события `host-status`, плагин `single-instance`, graceful `disconnect` при закрытии окна.
+- `desktop/ui/` — интерфейс без npm-сборки (HTML/CSS/JS): тёмно-синий фон, сине-фиолетовые
+  градиенты, Liquid Glass, экраны привязки, Online/Connecting/Reconnecting, ошибки хранилища,
+  подтверждение отвязки.
+
+## Сборка и проверка
+
+```powershell
+cd host/desktop/core
+cargo fmt --check
+cargo test
+
+cd ../src-tauri
+cargo fmt --check
+cargo check
+npx --yes @tauri-apps/cli@2 build
+# NSIS-установщик: target/release/bundle/nsis/ZanshinDesk Host_0.7.0_x64-setup.exe
+```
+
+Требования: Rust stable (MSVC), Node.js (только для CLI-сборки Tauri), WebView2 Runtime
+(в Windows 11 уже установлен). При первом запуске `tauri build` загружает NSIS-инструменты.
+
+## Использование
+
+1. Войдите в Android-приложение ZanshinDesk и нажмите «Добавить» — появится одноразовый
+   код вида `K7M2-PQ9X` (действует 10 минут).
+2. Запустите `ZanshinDesk Host`, укажите адрес сервера (по умолчанию
+   `http://127.0.0.1:8080`), введите код, при желании измените имя компьютера и нажмите
+   «Привязать компьютер».
+3. После регистрации приложение подключится к `/api/v1/host/ws`, отправит heartbeat и
+   покажет «В сети». Компьютер появится в списке устройств Android-приложения.
+4. «Отвязать компьютер» вызывает `POST /api/v1/host/disconnect`, очищает локальную сессию
+   и возвращает экран привязки. Закрытие окна корректно переводит компьютер в «Не в сети»,
+   но сохраняет сессию для следующего запуска.
+5. Если компьютер удалён из Android-приложения, сервер закрывает сокет и отклоняет токен:
+   приложение очищает сессию и показывает «Компьютер отвязан от аккаунта».
+
+---
+
+# Диагностический Test Host CLI (`host/src/`)
+
+> **Это НЕ production Windows Host и НЕ средство удалённого доступа.**
 > Минимальный консольный клиент для проверки backend-контрактов: привязка по коду,
 > heartbeat, статус Online/Offline и корректное отключение. Удалённого рабочего стола,
 > видео, ввода и GUI здесь нет. Токен хранится в обычном JSON-файле (не для продакшена).

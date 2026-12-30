@@ -256,7 +256,7 @@ pub async fn verify_email_code_handler(
             // by e-mail: an unknown address simply creates a new account.
             let user = db::login_or_register_email(&state.pool, &email).await?;
             let user_id = user.id;
-            let response = issue_session(&state, user).await?;
+            let response = issue_session(&state, user, "email").await?;
             tracing::info!(%user_id, "user signed in via email code");
             Ok(Json(response).into_response())
         }
@@ -270,6 +270,9 @@ pub async fn verify_email_code_handler(
                 &email,
                 Some(&email),
                 true,
+                None,
+                None,
+                None,
             )
             .await?
             {

@@ -18,6 +18,8 @@ pub struct UserRow {
     pub email: String,
     pub name: String,
     pub picture_url: Option<String>,
+    /// Public GitHub login (never a token); NULL for non-GitHub accounts.
+    pub github_login: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -67,6 +69,17 @@ struct LinkableOAuthFlow {
     result_provider_subject: Option<String>,
     result_provider_email: Option<String>,
     result_email_verified: Option<bool>,
+    result_provider_login: Option<String>,
+    result_name: Option<String>,
+    result_picture_url: Option<String>,
+}
+
+/// Result of consuming a one-time OAuth login ticket. The provider is the one
+/// that actually authenticated this session (used for `authProvider` in the client).
+#[derive(Debug, Clone, FromRow)]
+pub struct LoginTicket {
+    pub user_id: Uuid,
+    pub provider: String,
 }
 
 #[derive(Debug)]
@@ -88,7 +101,8 @@ pub enum EmailVerifyOutcome {
     NotFound,
 }
 
-const USER_COLUMNS: &str = "id, google_sub, email, name, picture_url, created_at, updated_at";
+const USER_COLUMNS: &str =
+    "id, google_sub, email, name, picture_url, github_login, created_at, updated_at";
 const IDENTITY_COLUMNS: &str =
     "id, user_id, provider, provider_subject, provider_email, email_verified, created_at, updated_at";
 
@@ -128,7 +142,11 @@ pub struct HostHeartbeatOutcome {
 
 #[derive(Debug)]
 pub enum RotateOutcome {
-    Rotated { user_id: Uuid, family_id: Uuid },
+    Rotated {
+        user_id: Uuid,
+        family_id: Uuid,
+        auth_provider: Option<String>,
+    },
     Invalid,
     Replayed,
     Expired,
@@ -232,7 +250,30 @@ pub async fn login_or_register_oauth(
             .bind(profile.email_verified)
             .fetch_one(&mut *tx)
             .await?;
-        let user = get_user_by_identity(&mut tx, &identity).await?;
+        // Refresh the stored public profile from the provider. This keeps the
+        // GitHub display name, username and avatar URL current on every login
+        // without any extra OAuth flow in the Android app.
+        let update_user = format!(
+            "UPDATE users
+             SET github_login = CASE WHEN $2 = 'github' THEN COALESCE($3, github_login) ELSE github_login END,
+                 name = COALESCE($4, name),
+                 picture_url = COALESCE($5, picture_url),
+                 updated_at = now()
+             WHERE id = $1
+             RETURNING {USER_COLUMNS}"
+        );
+        let user = sqlx::query_as::<_, UserRow>(&update_user)
+            .bind(identity.user_id)
+            .bind(provider)
+            .bind(if provider == "github" {
+                profile.username.as_deref()
+            } else {
+                None
+            })
+            .bind(profile.name.as_deref())
+            .bind(profile.picture_url.as_deref())
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
         return Ok(user);
     }
@@ -247,10 +288,15 @@ pub async fn login_or_register_oauth(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| default_name(&email));
     let google_sub = (provider == "google").then_some(profile.subject.as_str());
+    let github_login = if provider == "github" {
+        profile.username.as_deref()
+    } else {
+        None
+    };
 
     let insert_user = format!(
-        "INSERT INTO users (id, google_sub, email, name, picture_url)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO users (id, google_sub, email, name, picture_url, github_login)
+         VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING {USER_COLUMNS}"
     );
     let user = sqlx::query_as::<_, UserRow>(&insert_user)
@@ -259,6 +305,7 @@ pub async fn login_or_register_oauth(
         .bind(&email)
         .bind(&name)
         .bind(profile.picture_url.as_deref())
+        .bind(github_login)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -309,6 +356,7 @@ pub async fn login_or_register_email(pool: &PgPool, email: &str) -> Result<UserR
         email_verified: true,
         name: None,
         picture_url: None,
+        username: None,
     };
     login_or_register_oauth(pool, "email", &profile).await
 }
@@ -377,6 +425,33 @@ async fn find_user_provider_identity_tx(
         .await
 }
 
+async fn apply_linked_profile_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    provider: &str,
+    username: Option<&str>,
+    display_name: Option<&str>,
+    picture_url: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE users
+         SET github_login = CASE WHEN $2 = 'github' THEN COALESCE($3, github_login) ELSE github_login END,
+             name = CASE WHEN name = '' AND $4::text IS NOT NULL THEN $4 ELSE name END,
+             picture_url = COALESCE(picture_url, $5),
+             updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .bind(username)
+    .bind(display_name)
+    .bind(picture_url)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn link_identity_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -384,6 +459,9 @@ async fn link_identity_tx(
     subject: &str,
     email: Option<&str>,
     email_verified: bool,
+    username: Option<&str>,
+    display_name: Option<&str>,
+    picture_url: Option<&str>,
 ) -> Result<LinkIdentityOutcome, sqlx::Error> {
     if let Some(existing) = find_identity_tx(tx, provider, subject).await? {
         return Ok(if existing.user_id == user_id {
@@ -427,6 +505,7 @@ async fn link_identity_tx(
             .execute(&mut **tx)
             .await?;
         }
+        apply_linked_profile_tx(tx, user_id, provider, username, display_name, picture_url).await?;
         return Ok(LinkIdentityOutcome::Linked(identity));
     }
 
@@ -443,6 +522,7 @@ async fn link_identity_tx(
 
 /// Links a verified external identity to an account that is already authenticated.
 /// Never moves an identity from another account and never merges accounts by email.
+#[allow(clippy::too_many_arguments)]
 pub async fn link_identity(
     pool: &PgPool,
     user_id: Uuid,
@@ -450,10 +530,23 @@ pub async fn link_identity(
     subject: &str,
     email: Option<&str>,
     email_verified: bool,
+    username: Option<&str>,
+    display_name: Option<&str>,
+    picture_url: Option<&str>,
 ) -> Result<LinkIdentityOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let outcome =
-        link_identity_tx(&mut tx, user_id, provider, subject, email, email_verified).await?;
+    let outcome = link_identity_tx(
+        &mut tx,
+        user_id,
+        provider,
+        subject,
+        email,
+        email_verified,
+        username,
+        display_name,
+        picture_url,
+    )
+    .await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -629,7 +722,8 @@ pub async fn complete_oauth_link_flow(
              result_provider_email = $5,
              result_email_verified = $6,
              result_name = $7,
-             result_picture_url = $8
+             result_picture_url = $8,
+             result_provider_login = $9
          WHERE id = $1 AND mode = 'link'",
     )
     .bind(flow_id)
@@ -640,6 +734,7 @@ pub async fn complete_oauth_link_flow(
     .bind(profile.email_verified && profile.email.is_some())
     .bind(profile.name.as_deref())
     .bind(profile.picture_url.as_deref())
+    .bind(profile.username.as_deref())
     .execute(pool)
     .await?;
     Ok(())
@@ -652,15 +747,15 @@ pub async fn consume_login_ticket(
     ticket_hash: &str,
     client_nonce_hash: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<Option<LoginTicket>, sqlx::Error> {
+    sqlx::query_as::<_, LoginTicket>(
         "UPDATE auth_oauth_flows SET ticket_consumed_at = $2
          WHERE exchange_ticket_hash = $1 AND mode = 'login'
            AND (client_nonce_hash IS NULL OR client_nonce_hash = $3)
            AND ticket_consumed_at IS NULL
            AND exchange_ticket_expires_at > $2
            AND result_user_id IS NOT NULL
-         RETURNING result_user_id",
+         RETURNING result_user_id AS user_id, provider",
     )
     .bind(ticket_hash)
     .bind(now)
@@ -680,7 +775,8 @@ pub async fn complete_link_ticket(
 ) -> Result<LinkTicketOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let flow = sqlx::query_as::<_, LinkableOAuthFlow>(
-        "SELECT id, provider, result_provider_subject, result_provider_email, result_email_verified
+        "SELECT id, provider, result_provider_subject, result_provider_email, result_email_verified,
+                result_provider_login, result_name, result_picture_url
          FROM auth_oauth_flows
          WHERE exchange_ticket_hash = $1 AND mode = 'link' AND link_user_id = $2
            AND (client_nonce_hash IS NULL OR client_nonce_hash = $4)
@@ -717,8 +813,22 @@ pub async fn complete_link_ticket(
         subject,
         flow.result_provider_email.as_deref(),
         flow.result_email_verified.unwrap_or(false),
+        flow.result_provider_login.as_deref(),
+        flow.result_name.as_deref(),
+        flow.result_picture_url.as_deref(),
     )
     .await?;
+    if matches!(outcome, LinkIdentityOutcome::AlreadyLinked(_)) {
+        apply_linked_profile_tx(
+            &mut tx,
+            user_id,
+            &flow.provider,
+            flow.result_provider_login.as_deref(),
+            flow.result_name.as_deref(),
+            flow.result_picture_url.as_deref(),
+        )
+        .await?;
+    }
     tx.commit().await?;
 
     Ok(match outcome {
@@ -929,6 +1039,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_refresh_token(
     pool: &PgPool,
     id: Uuid,
@@ -936,16 +1047,18 @@ pub async fn create_refresh_token(
     user_id: Uuid,
     token_hash: &str,
     expires_at: DateTime<Utc>,
+    auth_provider: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at, auth_provider)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(id)
     .bind(family_id)
     .bind(user_id)
     .bind(token_hash)
     .bind(expires_at)
+    .bind(auth_provider)
     .execute(pool)
     .await?;
     Ok(())
@@ -964,7 +1077,7 @@ pub async fn rotate_refresh_token(
     let mut tx = pool.begin().await?;
 
     let row = sqlx::query(
-        "SELECT id, family_id, user_id, expires_at, revoked_at
+        "SELECT id, family_id, user_id, expires_at, revoked_at, auth_provider
          FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE",
     )
     .bind(old_token_hash)
@@ -981,6 +1094,22 @@ pub async fn rotate_refresh_token(
     let user_id: Uuid = row.get("user_id");
     let expires_at: DateTime<Utc> = row.get("expires_at");
     let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
+    let stored_provider: Option<String> = row.get("auth_provider");
+    // Sessions issued before 0.7.0 have no stored provider. Resolve it once here
+    // (first linked identity; legacy accounts are Google) and store it on the
+    // rotated token so later refreshes keep the same answer.
+    let auth_provider = match stored_provider {
+        Some(provider) => Some(provider),
+        None => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT provider FROM auth_identities
+                 WHERE user_id = $1 ORDER BY created_at, provider LIMIT 1",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    };
 
     if revoked_at.is_some() {
         sqlx::query(
@@ -1015,19 +1144,54 @@ pub async fn rotate_refresh_token(
     .await?;
 
     sqlx::query(
-        "INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at, auth_provider)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(new_token_id)
     .bind(family_id)
     .bind(user_id)
     .bind(new_token_hash)
     .bind(new_expires_at)
+    .bind(auth_provider.as_deref())
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
-    Ok(RotateOutcome::Rotated { user_id, family_id })
+    Ok(RotateOutcome::Rotated {
+        user_id,
+        family_id,
+        auth_provider,
+    })
+}
+
+/// Provider that authenticated a session family. Rows created before 0.7.0 have
+/// no stored provider, so fall back to the account's first linked identity
+/// (legacy 0.5.0 accounts are Google). Used by `/auth/me` to report honest
+/// `authProvider` even for sessions persisted across the upgrade.
+pub async fn session_auth_provider(
+    pool: &PgPool,
+    family_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    let stored = sqlx::query_scalar::<_, String>(
+        "SELECT auth_provider FROM refresh_tokens
+         WHERE family_id = $1 AND user_id = $2 AND auth_provider IS NOT NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(family_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    if stored.is_some() {
+        return Ok(stored);
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT provider FROM auth_identities
+         WHERE user_id = $1 ORDER BY created_at, provider LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
 }
 
 pub async fn revoke_family_by_refresh_hash(

@@ -99,6 +99,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var oauthJob: Job? = null
     private var oauthExpiryJob: Job? = null
     private var identitiesJob: Job? = null
+    private var profileJob: Job? = null
     private var emailJob: Job? = null
     private var unlinkJob: Job? = null
     private var lastHandledRedirect: String? = null
@@ -146,11 +147,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             oauthJob = null
             emailJob?.cancel()
             emailJob = null
+            profileJob?.cancel()
+            profileJob = null
             _emailFlow.value = EmailFlowState.Hidden
             _identities.value = IdentitiesState.Loading
         } else {
             _authNotice.value = null
             loadIdentities(showLoading = true)
+            // 0.7.0: подтягиваем актуальный профиль (аватар, GitHub username,
+            // способ входа) без повторной OAuth-авторизации. Сессия могла быть
+            // сохранена предыдущей версией, где этих полей ещё не было.
+            refreshProfile()
+        }
+    }
+
+    /**
+     * Тихо обновляет профиль через существующий `/api/v1/auth/me`. Ошибки не
+     * показываются: профиль не критичен, а сохранённая сессия остаётся рабочей.
+     */
+    private fun refreshProfile() {
+        val userId = auth.state.value.user?.id ?: return
+        profileJob?.cancel()
+        profileJob = viewModelScope.launch {
+            try {
+                val fresh = backend.me()
+                if (auth.state.value.user?.id == userId) {
+                    auth.updateProfile(fresh)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Оставляем профиль, сохранённый в сессии.
+            }
         }
     }
 
@@ -392,6 +420,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             isError = false
                         )
                         clearPendingOAuth()
+                        // Привязка GitHub обновляет публичный username и аватар
+                        // на сервере — подтягиваем профиль в текущую сессию.
+                        if (pending.provider == "github") refreshProfile()
                     }
                 }
             } catch (e: CancellationException) {

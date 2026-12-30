@@ -1,15 +1,22 @@
-# ZanshinDesk 0.6.1 — Multi-Provider Authentication + Android WebSocket hotfix
+# ZanshinDesk 0.7.0 — GitHub-профиль в Android и Windows Host
 
-Версия 0.6.1 — патч-релиз 0.6.0: исправлен критический Android crash
-`IllegalArgumentException: unexpected scheme: wss` в `HttpTransport.wsUrl()`.
-Пользователь входит через **Яндекс ID**, **GitHub** или **одноразовый код на электронную почту**
-и попадает в **один аккаунт ZanshinDesk** со всеми своими компьютерами. Google остаётся
-дополнительным совместимым способом входа для существующих аккаунтов 0.5.0.
+Версия 0.7.0 добавляет к мультипровайдерному аккаунту 0.6.x две вещи:
+
+- **Android:** реальный GitHub-профиль (аватар, отображаемое имя, `@username`) через
+  существующую сессию и `GET /api/v1/auth/me`, асинхронную загрузку и кэш аватара,
+  маленький бейдж GitHub поверх аватара только для сессий, вошедших через GitHub, и
+  обновлённую страницу аккаунта (имя, `@username`, email, источник входа, «Выйти»).
+- **Windows:** настоящее приложение **ZanshinDesk Host** (Rust + Tauri 2, `host/desktop/`):
+  привязка по одноразовому коду из Android через существующий `/api/v1/hosts/register`,
+  хранение сессии в Windows Credential Manager, WebSocket-присутствие и heartbeat,
+  статусы «В сети» / «Подключение…» / «Переподключение…», отвязка компьютера.
+- **Backend:** аддитивная миграция `20261231000001_github_profile.sql`; `UserDto` получил
+  `githubUsername` и `authProvider`; `/auth/me` возвращает способ входа текущей сессии.
 
 ```
 Android Client  <── HTTPS / WSS ──>  Backend (Rust, Axum)  <── HTTPS / WSS ──>  Windows Host
-  source/ZanshinDesk                  │  PostgreSQL + SQLx                          host/ (диагностический
-  Compose UI 0.6.1 +                  │  Yandex ID / GitHub / SMTP / Google         тестовый CLI)
+  source/ZanshinDesk                  │  PostgreSQL + SQLx                          host/desktop/ (Tauri 2)
+  Compose UI 0.7.0 +                  │  Yandex ID / GitHub / SMTP / Google         core/ (Rust) + ui/
   OAuth via Custom Tabs               ▼
   + Email OTP UI                     Yandex ID, GitHub, SMTP-сервер
 ```
@@ -18,48 +25,92 @@ Android Client  <── HTTPS / WSS ──>  Backend (Rust, Axum)  <── HTTPS
 
 | Папка | Назначение |
 |---|---|
-| `source/ZanshinDesk` | Android-приложение (Compose, Kotlin 2.0.21, AGP 8.7.3, версия **0.6.1 / versionCode 7**) |
+| `source/ZanshinDesk` | Android-приложение (Compose, Kotlin 2.0.21, AGP 8.7.3, версия **0.7.0 / versionCode 8**) |
 | `backend` | Rust backend: Axum 0.8, Tokio, PostgreSQL, SQLx 0.8, Serde, JWT + refresh-сессии, OAuth 2.0 (PKCE), SMTP |
-| `host` | **Диагностический тестовый Host CLI**, а не готовая программа для Windows (не изменялся с 0.5.0) |
+| `host/desktop` | **ZanshinDesk Host для Windows 0.7.0**: Rust core + Tauri 2 оболочка + HTML/CSS/JS UI |
+| `host` (корень) | Диагностический Test Host CLI (`host/src/`) — оставлен без изменений для проверки контрактов |
 | `.github/workflows/apk.yml` | JVM unit-тесты (`testDebugUnitTest`) и сборка Debug APK (Java 17, Gradle 8.9, artifact `ZanshinDesk-debug`) |
-| `.github/workflows/backend.yml` | CI: `cargo fmt`, `cargo check`, `cargo test` с PostgreSQL 17 |
+| `.github/workflows/backend.yml` | CI backend: `cargo fmt`, `cargo check`, `cargo test` с PostgreSQL 17 |
+| `.github/workflows/host.yml` | CI Windows Host: `cargo fmt --check`, `cargo check`, `cargo test` для `host/desktop/core` и Tauri-оболочки, сборка приложения |
 
-> **Честно о проверке.** В среде разработки реально запускались: `cargo fmt --check`,
-> `cargo check --all-targets --locked`, `cargo test --locked` с настоящим PostgreSQL 17 —
-> **55 тестов пройдено** (30 unit + 6 API + 3 Google verifier + 4 SMTP + 12 multi-provider),
-> включая миграцию реальной схемы 0.5.0 → 0.6.0 и OAuth-потоки против локальных mock-серверов
-> Яндекса/GitHub, а также SMTP против локального mock-сервера. Android: `gradle testDebugUnitTest`
-> — **8 тестов пройдено** (URL/WebSocket/reconnect/cancel/сессия), `gradle assembleDebug` —
-> **BUILD SUCCESSFUL** (Gradle 8.9, JDK 21, Android SDK 35). `host/` компилируется без изменений.
+> **Честно о проверке.** В среде разработки реально запускались:
+> backend — `cargo fmt --all -- --check`, `cargo check --all-targets --locked --offline`,
+> `cargo test --locked --offline` с настоящим PostgreSQL 17: **55 тестов пройдено, 0 упало**
+> (30 unit + 6 API + 3 Google verifier + 4 SMTP + 12 multi-provider), включая миграцию
+> реальной схемы 0.5.0 → 0.6.0 и OAuth-потоки против локальных mock-серверов Яндекса/GitHub;
+> Android — `gradle testDebugUnitTest --no-daemon`: **23 теста пройдено, 0 упало**
+> (`ApiWebSocketTest` 8, `AvatarCacheTest` 8, `ProfileTest` 7); `gradle assembleDebug` —
+> **BUILD SUCCESSFUL**; Windows Host core — `cargo test` в `host/desktop/core`: **28 тестов
+> пройдено, 0 упало** (включая WebSocket против mock-backend и roundtrip в Windows
+> Credential Manager); Tauri-оболочка — `cargo check` успешно; `npx @tauri-apps/cli@2 build`
+> в `host/desktop/src-tauri` — **успешно**: собраны `zanshindesk-host.exe` (release) и
+> NSIS-установщик `ZanshinDesk Host_0.7.0_x64-setup.exe` (≈ 2,95 МиБ). Собранный exe запущен
+> локально, окно «ZanshinDesk Host» открылось и закрылось штатно (код выхода 0, без падения).
 >
 > **Что НЕ проверялось живьём:** реальный вход через настоящие Яндекс ID и GitHub, реальная
-> доставка письма через настоящий SMTP, и работа Android-экрана входа/диплинка на физическом
-> устройстве или эмуляторе. Для этого нужны собственные OAuth-приложения, SMTP-доступ и
-> устройство — в среде разработки их нет. Все перечисленные потоки проверены только на
-> mock-серверах и unit/integration-тестами; заявлять их «рабочими в бою» без вашей настройки
-> нельзя. GitHub Actions workflows написаны, но в GitHub не запускались.
+> доставка письма через настоящий SMTP, работа Android на физическом устройстве/эмуляторе
+> (реальный аватар GitHub, бейдж, deep link, Custom Tabs), живая связка Android ↔ backend ↔
+> Windows Host. Для этого нужны собственные OAuth-приложения, SMTP-доступ и устройство —
+> в среде разработки их нет. Все перечисленные потоки проверены только на mock-серверах и
+> unit/integration-тестами; GitHub Actions workflows написаны, но в GitHub не запускались.
 
 ---
 
-## 0.6.1 — исправление Android WebSocket
+## 0.7.0 — что нового
 
-- **Причина crash:** `HttpTransport.wsUrl()` строил `HttpUrl` со схемой `wss`/`ws`, а
-  `okhttp3.HttpUrl.Builder.scheme()` принимает только `http`/`https` и бросает
-  `IllegalArgumentException: unexpected scheme: wss`. Исключение возникало после успешного
-  OAuth в `BackendApi.updates()`/`openUpdatesSocket()` и роняло приложение.
-- **Исправление:** `wsUrl(path)` теперь возвращает обычный `http`/`https` `HttpUrl`
-  (без изменения сигнатуры), а OkHttp WebSocket API сам выполняет upgrade: `https` → WSS,
-  `http` → WS. Путь `/api/v1/devices/ws`, query-параметры, порт и заголовок
-  `Authorization: Bearer ...` сохраняются.
-- **Устойчивость:** `BackendApi.updates()` перехватывает любые не-cancellation ошибки
-  WebSocket-клиента (включая неожиданные runtime exceptions), переподключается с прежней
-  нарастающей паузой и не меняет OAuth-сессию; `ComputerRepository.observeUpdates()` также
-  не пробрасывает неожиданные сбои в UI и сохраняет уже загруженный список. Отмена корутины
-  по-прежнему отменяет сокет через `awaitClose` и не запускает переподключение.
-- **Версии:** Android `versionCode = 7`, `versionName = "0.6.1"`; backend package `0.6.1`
-  (функциональность и API не менялись). Добавлены Android unit-тесты
-  `ApiWebSocketTest` (8 тестов, JUnit 4 + OkHttp MockWebServer), в `apk.yml` добавлен шаг
-  `testDebugUnitTest`.
+### Android
+
+- `User` расширен полями `githubUsername: String?` и `authProvider: String?` (со значениями
+  по умолчанию `null`, чтобы старые сохранённые сессии читались без ошибок).
+- `BackendApi.me()` — `GET /api/v1/auth/me`; `AuthRepository.updateProfile(user)` обновляет
+  профиль в текущей сессии без перевыпуска/потери токенов; `MainViewModel.refreshProfile()`
+  вызывается при смене аккаунта и после успешной привязки GitHub, отменяется при выходе.
+- Аватар: `AvatarCache.kt` (чистый JVM: только `https://`, SHA-256 ключ кэша, проверка
+  сигнатуры изображения, лимит размера) + `AvatarLoader.kt` (`LruCache` в памяти + диск в
+  `cacheDir/avatars`, асинхронная загрузка, плейсхолдер при ошибке). Новых зависимостей нет
+  (Coil не используется).
+- `Components.kt`: `Avatar(size, user, ...)` с кликабельным аватаром и `GitHubBadge` — маленький
+  бейдж `GH` в правом нижнем углу аватара, не закрывающий фото. Показывается **только** при
+  `user.authProvider == "github"`, не для `githubUsername != null` и не для Яндекс/Email/Google.
+- `Screens.kt`: страница аккаунта показывает аватар, отображаемое имя, `@username`, email,
+  «Вход через …» с бейджем провайдера и кнопку «Выйти». Вход через Яндекс, GitHub и почту
+  остаётся основным; Google-совместимость 0.5.0 не удалена. Client Secret GitHub в APK не
+  хранится; токены не логируются.
+- `versionCode = 8`, `versionName = "0.7.0"`. Новые тесты: `ProfileTest.kt` (7) и
+  `AvatarCacheTest.kt` (8).
+
+### Backend
+
+- Миграция `backend/migrations/20261231000001_github_profile.sql` (только добавление):
+  `users.github_login`, `auth_oauth_flows.result_provider_login`, `refresh_tokens.auth_provider`.
+- GitHub OAuth сохраняет `login` в `users.github_login`; повторный вход обновляет имя/аватар.
+  При привязке GitHub к существующему аккаунту уже установленный аватар не перезаписывается.
+- `authProvider` в `UserDto` и `/auth/me` — способ входа текущей сессии (`github` / `yandex`
+  / `email` / `google`); для legacy refresh-токенов определяется по первой привязанной identity.
+- Публичные контракты 0.5.0/0.6.x не сломаны; все прежние тесты и 12 multi-provider тестов
+  обновлены/проходят.
+
+### Windows Host (`host/desktop/`)
+
+- `core/` — библиотека `zanshin-host-core` 0.7.0: только существующие endpoint-ы
+  `/api/v1/hosts/register`, `/api/v1/host/me`, `/api/v1/host/heartbeat`,
+  `/api/v1/host/disconnect`, `/api/v1/host/ws`. Одноразовый код проверяется локально
+  (алфавит backend) и окончательно — сервером.
+- WebSocket: ping каждые `max(1, heartbeatIntervalSecs/2)` и сразу в ответ на серверный `ping`;
+  при обрыве сокета — REST `heartbeat {online:false}`, затем переподключение с паузой
+  1→2→4→8→15 с. Отклонённый токен (401/403/404/`host_not_found`) очищает хранилище и
+  переводит приложение в «Компьютер отвязан от аккаунта»; удаление компьютера в Android
+  приводит к тому же через закрытие сокета сервером.
+- Сессия хранится одним JSON-блоком в **Windows Credential Manager** (service
+  `ZanshinDesk.Host`, account `paired-session`, crate `keyring` с `windows-native`), без
+  открытых файлов токенов; `Debug` для сессии редактирует токен. Секреты не пишутся в логи.
+- `src-tauri/` — Tauri 2.13: команды `get_status`, `pair`, `unpair`, события `host-status`,
+  `single-instance` (повторный запуск фокусирует окно), graceful `/host/disconnect` при
+  закрытии окна, CSP, capability `core:default`.
+- `ui/` — тёмно-синий фон, сине-фиолетовые градиенты, Liquid Glass карточки, мягкое свечение
+  и плавные анимации: экран привязки (код, имя ПК, адрес сервера), экраны подключения
+  (Online / Connecting / Reconnecting с таймером и попыткой), ошибка хранилища, диалог
+  подтверждения отвязки, тост ошибок.
 
 ---
 
@@ -914,11 +965,37 @@ callback на backend — используйте туннель/reverse proxy с
 
 ---
 
-## 9. Тестовый Host CLI (`host/`)
+## 9. Windows Host (`host/desktop/`)
 
-Без изменений с 0.5.0. `host/` — диагностический CLI, не production Windows Host; в нём нет
-UI, стриминга и защищённого хранилища токена. Команды `register`, `run`, `disconnect`;
-подробности — в `host/README.md`.
+Production-приложение **ZanshinDesk Host** для Windows: Rust (`zanshin-host-core` 0.7.0) +
+Tauri 2.13 (WebView2), UI на HTML/CSS/JS без npm-сборки. Использует **только** существующие
+endpoint-ы backend: `POST /api/v1/hosts/register`, `GET /api/v1/host/me`,
+`POST /api/v1/host/heartbeat`, `POST /api/v1/host/disconnect`, `GET /api/v1/host/ws`.
+
+- **Привязка:** одноразовый код из Android (формат `XXXX-XXXX`, алфавит backend), необязательное
+  имя компьютера, адрес сервера. Код проверяется локально и окончательно сервером; повторно
+  использованный/просроченный код возвращает ошибку backend, которая показывается в UI.
+- **Сессия:** `{server, hostToken, computerId, computerName, hostname, pairedAtMs}` одним
+  JSON-блоком в Windows Credential Manager (`ZanshinDesk.Host` / `paired-session`, crate
+  `keyring` 3.6.3, `windows-native`). Открытых файлов токенов нет; `Debug` сессии скрывает
+  токен; логи не содержат токенов/кодов.
+- **Присутствие:** после `connected` с сервера — статус Online; ping каждые
+  `max(1, heartbeatIntervalSecs/2)` с и ответ сразу на серверный `ping`; таймаут тишины
+  `max(offlineAfterSecs, 2*interval, 10)`. При обрыве сокета — REST `heartbeat {online:false}`,
+  затем переподключение 1→2→4→8→15 с. Закрытие окна отправляет `/host/disconnect` и сохраняет
+  сессию; следующий запуск сам восстанавливает присутствие.
+- **Отвязка:** кнопка «Отвязать компьютер» с подтверждением — `disconnect`, очистка хранилища,
+  возврат к экрану привязки. Если компьютер удалён в Android-приложении или токен отклонён
+  сервером, приложение очищает сессию и показывает «Компьютер отвязан от аккаунта».
+- **Интерфейс:** тёмно-синий фон, сине-фиолетовые градиенты, Liquid Glass, мягкое свечение,
+  плавные анимации; экраны привязки, Online/Connecting/Reconnecting, ошибки хранилища, диалог
+  подтверждения. Никакого стриминга, ввода, передачи файлов и лишних настроек.
+- **Сборка:** `npx --yes @tauri-apps/cli@2 build` в `host/desktop/src-tauri` (нужны Rust MSVC,
+  Node.js, WebView2). Локально собраны `target/release/zanshindesk-host.exe` и установщик
+  `target/release/bundle/nsis/ZanshinDesk Host_0.7.0_x64-setup.exe`; установщик не подписан
+  (SmartScreen может показать предупреждение).
+- Диагностический CLI `host/src/` (`register`, `run`, `disconnect`) сохранён без изменений;
+  подробности — в `host/README.md`.
 
 ---
 
@@ -946,13 +1023,24 @@ UI, стриминга и защищённого хранилища токена
 - `dtolnay/rust-toolchain@stable` (rustfmt), кэш `Swatinem/rust-cache@v2`.
 - В `backend/`: `cargo fmt --all -- --check`, `cargo check --all-targets --locked`,
   `cargo test --locked`.
-- В `host/`: `cargo fmt --all -- --check`, `cargo check --locked`.
+- В `host/` (диагностический CLI): `cargo fmt --all -- --check`, `cargo check --locked`.
 - В `env` только публичные тестовые значения (`DATABASE_URL` к сервису, тестовые
   `JWT_SECRET`, `PAIRING_CODE_PEPPER`, `GOOGLE_CLIENT_ID`); реальные секреты провайдеров
   для тестов не требуются — все OAuth/SMTP-тесты используют локальные mock-серверы.
 - Реальные секреты для деплоя (`YANDEX_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`,
   `SMTP_PASSWORD`, `JWT_SECRET`, `PAIRING_CODE_PEPPER`) храните только в GitHub **Secrets**
   (или secret-хранилище платформы), никогда — в Variables, файлах репозитория или логах.
+
+### 10.3. `host.yml`
+
+- `windows-latest`, Rust stable (MSVC, rustfmt), кэш `Swatinem/rust-cache@v2`.
+- `host/desktop/core`: `cargo fmt --check`, `cargo test --locked` (28 тестов, включая
+  WebSocket против mock-backend и roundtrip в Windows Credential Manager).
+- `host/desktop/src-tauri`: `cargo fmt --check`, `cargo check --locked`, `cargo test --locked`.
+- Сборка Tauri-приложения и NSIS-установщика: `npx --yes @tauri-apps/cli@2 build`.
+- Артефакт `ZanshinDesk-Host-windows`: `host/desktop/src-tauri/target/release/bundle/nsis/*.exe`
+  (и сам `.exe`, если сборка бандла не удалась, шаг не маскируется).
+- Секреты не требуются: сборка не подписывает установщик и не обращается к backend.
 
 ---
 
@@ -963,13 +1051,18 @@ UI, стриминга и защищённого хранилища токена
 | Проверка | Результат |
 |---|---|
 | PostgreSQL 17.12 portable, `127.0.0.1:55432` | Использован для `cargo test` |
-| `cargo fmt --all -- --check` (backend, host) | Пройдено |
+| `cargo fmt --all -- --check` (backend, host CLI) | Пройдено |
 | `cargo check --all-targets --locked --offline` (backend) | Пройдено |
 | `cargo test --locked --offline` (backend, реальный `DATABASE_URL`) | **55 тестов пройдено, 0 упало** |
-| `cargo check --locked --offline` (host) | Пройдено |
-| `gradle testDebugUnitTest` (Android JVM, MockWebServer) | **8 тестов пройдено, 0 упало** |
-| `gradle assembleDebug` (Gradle 8.9, JDK 21, Android SDK 35) | **BUILD SUCCESSFUL**, Debug APK собран |
+| `cargo check --locked` (host CLI) | Пройдено, CLI не изменялся |
+| `cargo test` (host/desktop/core) | **28 тестов пройдено, 0 упало** |
+| `cargo fmt --check`, `cargo check --locked`, `cargo test --locked` (host/desktop/src-tauri) | Пройдено |
+| `npx @tauri-apps/cli@2 build` (host/desktop/src-tauri, release) | **Успешно**: `zanshindesk-host.exe` + `ZanshinDesk Host_0.7.0_x64-setup.exe` (NSIS, 2,95 МиБ) |
+| Запуск release-exe без backend | Окно открылось, закрытие штатное, exit code 0; реальная привязка не проверялась |
+| `gradle testDebugUnitTest --no-daemon` (Android JVM) | **23 теста пройдено, 0 упало** (`ApiWebSocketTest` 8, `AvatarCacheTest` 8, `ProfileTest` 7) |
+| `gradle assembleDebug --no-daemon` (Gradle 8.9, JDK 21, Android SDK) | **BUILD SUCCESSFUL**, Debug APK собран |
 | Реальные входы Яндекс/GitHub, реальный SMTP, Android на устройстве | **Не проверялись** (нет credentials/устройства) |
+| Живая связка Android ↔ backend ↔ Windows Host | **Не проверялась** (только mock-backend в тестах) |
 | GitHub Actions workflows | **Не запускались** в GitHub |
 
 ### Состав 55 тестов backend
@@ -1020,6 +1113,21 @@ UI, стриминга и защищённого хранилища токена
       host-credential, pairing-код и refresh-сессия сохранены; создана identity `google`;
       повторный Google-вход находит тот же `user_id`.
 
+### Android-тесты 0.7.0 (новые)
+
+- **`ProfileTest.kt` (7):** декодирование GitHub-профиля (`githubUsername`, `authProvider`,
+  аватар); загрузка legacy-сессии без новых полей без бейджа; бейдж зависит только от
+  `authProvider == "github"`, а не от привязанного GitHub; нормализация `githubHandle` и
+  отклонение небезопасных значений; `profileDisplayName` (имя → `@login` → email → заглушка);
+  `BackendApi.me()` вызывает `GET /api/v1/auth/me` с Bearer и разбирает профиль;
+  `updateProfile` заменяет пользователя, сохраняет токены и игнорирует чужой `userId`.
+- **`AvatarCacheTest.kt` (8):** только `https://` URL; стабильный SHA-256 ключ кэша, разный
+  для разных URL; распознавание сигнатур распространённых форматов и отклонение HTML;
+  однократная загрузка с последующим ответом из дискового кэша; `null` без кэширования при
+  HTTP-ошибке, HTML или превышении размера; отказ от сети для неподдерживаемого URL;
+  замена повреждённой записи кэша свежей загрузкой; сетевая ошибка возвращает `null` и не
+  создаёт файл кэша.
+
 ### Состав 8 Android-тестов (0.6.1)
 
 `ApiWebSocketTest.kt` (JVM unit-тесты, JUnit 4 + OkHttp MockWebServer):
@@ -1065,25 +1173,25 @@ UI, стриминга и защищённого хранилища токена
 
 ### Реализовано и проверено тестами/сборкой
 
-- Backend 0.6.1: единая модель аккаунта `users + auth_identities`, аддитивная миграция
-  0.5.0 → 0.6.0 без потери пользователей/компьютеров/сессий; API 0.6.0 не изменён.
-- Яндекс ID OAuth 2.0 (PKCE, state, серверный обмен, профиль) — на mock-сервере.
-- GitHub OAuth (state, серверный обмен, `/user`, `/user/emails`, verified email, числовой id) —
-  на mock-сервере.
-- Email OTP: запрос → SMTP → проверка → сессия; одноразовость, TTL, лимит попыток,
-  cooldown, per-email и per-IP лимиты, HMAC-хранение, честная недоступность без SMTP — тесты
-  с in-memory sender и локальным mock SMTP.
-- Привязка/отвязка способов входа, запрет отвязки последнего, отказ unsafe merge по email.
-- Единые сессии ZanshinDesk для всех провайдеров: JWT + rotating refresh, replay detection,
-  logout, `/auth/me`.
-- Google-совместимость 0.5.0 и миграция legacy-аккаунтов.
-- Android 0.6.1: все экраны и логика 0.6.0 сохранены, проект собирается в Debug APK;
-  дизайн 0.5.0 сохранён; Custom Tabs + deep link + email-диалог + управление способами входа.
-  Исправлен WebSocket URL (http/https вместо ws/wss), сбой сокета не роняет приложение и не
-  отменяет OAuth-сессию; 8 JVM-тестов проходят.
-- `host/` и прежние API устройств/pairing/presence не сломаны.
-- Workflows `apk.yml` (unit-тесты + сборка APK) и `backend.yml`, `.env.example`,
-  `docker-compose.yml`, README.
+- Backend 0.7.0: единая модель аккаунта `users + auth_identities`; аддитивные миграции
+  0.5.0 → 0.6.0 → 0.7.0 без потери пользователей/компьютеров/сессий; прежние API сохранены.
+- Яндекс ID OAuth 2.0 (PKCE, state, серверный обмен, профиль), GitHub OAuth (state, серверный
+  обмен, `/user`, `/user/emails`, verified email, числовой id, `login` → `github_login`),
+  Email OTP (SMTP, TTL, попытки, cooldown, лимиты), привязка/отвязка способов входа,
+  единые сессии JWT + rotating refresh, Google-совместимость 0.5.0 — проверено тестами на
+  mock-серверах и реальном PostgreSQL 17.
+- `UserDto.githubUsername`, `UserDto.authProvider` и `GET /api/v1/auth/me`; `authProvider`
+  фиксируется в refresh-сессии и определяется для legacy-токенов.
+- Android 0.7.0: реальный GitHub-профиль через существующую сессию, асинхронный аватар с
+  memory/disk-кэшем и плейсхолдером, бейдж `GH` только для GitHub-сессии, страница аккаунта
+  (аватар, имя, `@username`, email, источник входа, «Выйти»), кликабельный аватар; 23 JVM-теста
+  и Debug APK собираются; дизайн 0.6.x сохранён.
+- Windows Host 0.7.0 (`host/desktop/`): Rust core (pairing, Windows Credential Manager,
+  WebSocket presence, heartbeat, reconnect backoff, unlink, graceful shutdown) + Tauri 2
+  оболочка + Liquid Glass UI; 28 тестов core, `cargo check` Tauri, release-сборка/установщик
+  (см. раздел 11).
+- `host/` (диагностический CLI) и прежние API устройств/pairing/presence не сломаны.
+- Workflows `apk.yml`, `backend.yml`, `host.yml`, `.env.example`, `docker-compose.yml`, README.
 
 ### Требует ваших внешних данных (не может быть проверено здесь)
 
@@ -1091,17 +1199,45 @@ UI, стриминга и защищённого хранилища токена
   HTTPS callback-URL, заполнение `backend/.env`.
 - SMTP-доступ (хост, порт, логин, пароль, отправитель).
 - HTTPS-домен/туннель для backend, чтобы провайдеры приняли callback.
-- Устройство/эмулятор Android для живой проверки входа и deep link.
+- Устройство/эмулятор Android и Windows-учётка с реальным backend для живой проверки входа,
+  аватара, pairing, списка устройств и Online/Offline.
 
-### Не реализовано в 0.6.x (вне объёма)
+### Не реализовано в 0.7.0 (вне объёма)
 
-- Удалённое управление/стриминг экрана, production Windows Host, push-уведомления,
+- Удалённое управление/стриминг экрана, WebRTC, передача файлов, push-уведомления,
   горизонтальное масштабирование (in-memory Hub/rate limiter), веб-кабинет, 2FA,
-  Android instrumented/UI-тесты.
+  Android instrumented/UI-тесты, подпись установщика Windows.
 
 ---
 
 ## 13. Новые и изменённые файлы
+
+### 0.7.0
+
+Новые:
+
+- `backend/migrations/20261231000001_github_profile.sql`
+- `source/ZanshinDesk/app/src/main/java/com/zanshin/desk/Profile.kt`
+- `source/ZanshinDesk/app/src/main/java/com/zanshin/desk/AvatarCache.kt`
+- `source/ZanshinDesk/app/src/main/java/com/zanshin/desk/AvatarLoader.kt`
+- `source/ZanshinDesk/app/src/test/java/com/zanshin/desk/ProfileTest.kt`
+- `source/ZanshinDesk/app/src/test/java/com/zanshin/desk/AvatarCacheTest.kt`
+- `host/desktop/core/Cargo.toml`, `host/desktop/core/Cargo.lock`,
+  `host/desktop/core/src/{lib,error,protocol,storage,client,engine}.rs`
+- `host/desktop/src-tauri/Cargo.toml`, `host/desktop/src-tauri/Cargo.lock`,
+  `host/desktop/src-tauri/build.rs`, `host/desktop/src-tauri/src/{main,lib}.rs`
+- `host/desktop/src-tauri/tauri.conf.json`, `host/desktop/src-tauri/capabilities/default.json`
+- `host/desktop/src-tauri/icons/{32x32.png,128x128.png,128x128@2x.png,icon.ico}`
+- `host/desktop/ui/{index.html,styles.css,app.js}`
+- `.github/workflows/host.yml`
+
+Изменённые:
+
+- `backend/Cargo.toml`, `backend/Cargo.lock` (0.7.0), `backend/src/{db,models,auth,oauth,oauth_routes,email_auth,google,main}.rs`,
+  `backend/tests/multi_provider.rs`, `backend/README.md`
+- `source/ZanshinDesk/app/build.gradle.kts` (0.7.0 / versionCode 8),
+  `source/ZanshinDesk/app/src/main/java/com/zanshin/desk/{Auth,Api,MainViewModel,Components,Screens}.kt`
+- `host/README.md`, `README.md`, `docker-compose.yml`
 
 ### 0.6.1
 

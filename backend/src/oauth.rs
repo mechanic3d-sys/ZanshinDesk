@@ -13,7 +13,7 @@ use crate::validation::normalize_email;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const USER_AGENT: &str = "ZanshinDesk-Backend/0.6.1";
+const USER_AGENT: &str = "ZanshinDesk-Backend/0.7.0";
 const GITHUB_SCOPE: &str = "read:user user:email";
 
 /// Normalized, provider-verified profile. Only values returned by the provider's
@@ -25,6 +25,9 @@ pub struct OAuthProfile {
     pub email_verified: bool,
     pub name: Option<String>,
     pub picture_url: Option<String>,
+    /// Provider login/handle (for GitHub this is the public `login`, e.g. `octocat`).
+    /// Never a token or secret; persisted only for profile display in the client.
+    pub username: Option<String>,
 }
 
 #[async_trait]
@@ -309,10 +312,11 @@ impl OAuthProvider for YandexOAuthProvider {
             (None, Some(last)) => Some(last),
             (None, None) => None,
         };
+        let login = clean_optional(info.login, 100);
         let name = clean_optional(info.display_name, 100)
             .or_else(|| clean_optional(info.real_name, 100))
             .or(first_last)
-            .or_else(|| clean_optional(info.login, 100));
+            .or_else(|| login.clone());
 
         let picture_url = if info.is_avatar_empty == Some(true) {
             None
@@ -328,6 +332,7 @@ impl OAuthProvider for YandexOAuthProvider {
             email_verified,
             name,
             picture_url: clean_picture(picture_url),
+            username: login,
         })
     }
 }
@@ -532,7 +537,8 @@ impl OAuthProvider for GithubOAuthProvider {
             ));
         }
         let subject = user.id.to_string();
-        let name = clean_optional(user.name, 100).or_else(|| clean_optional(user.login, 100));
+        let login = clean_optional(user.login, 100);
+        let name = clean_optional(user.name, 100).or_else(|| login.clone());
 
         Ok(OAuthProfile {
             subject,
@@ -540,6 +546,7 @@ impl OAuthProvider for GithubOAuthProvider {
             email_verified,
             name,
             picture_url: clean_picture(user.avatar_url),
+            username: login,
         })
     }
 }

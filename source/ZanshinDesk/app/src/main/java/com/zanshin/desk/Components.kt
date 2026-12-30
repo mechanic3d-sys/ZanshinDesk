@@ -14,6 +14,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.TextAlign
@@ -215,11 +216,71 @@ fun ComputerCard(computer: Computer, index: Int, onConnect: () -> Unit, onDelete
     }
 }
 
+/**
+ * Маленький, но заметный бейдж GitHub в правом нижнем углу аватара.
+ * Тёмное кольцо отделяет его от фотографии и не даёт бейджу слиться с фоном.
+ */
 @Composable
-fun Avatar(size: Dp) = Box(
-    Modifier.size(size).clip(CircleShape).background(Brush.linearGradient(listOf(Accent, Color(0xFF6B3FD4)))),
-    Alignment.Center
-) { Icon(Icons.Rounded.Person, "Аватар", Modifier.size(size * .65f), Color.White) }
+fun GitHubBadge(modifier: Modifier = Modifier, size: Dp = 20.dp) {
+    Box(
+        modifier.size(size).clip(CircleShape)
+            .background(Color(0xFF0D1235))
+            .padding(2.dp)
+            .clip(CircleShape)
+            .background(Brush.linearGradient(providerBadgeColors("github")))
+            .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            "GH",
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = (size.value * 0.34f).sp,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Аватар пользователя: реальная фотография из GitHub/Яндекса (асинхронно,
+ * с кэшем) либо аккуратный плейсхолдер. Бейдж GitHub рисуется только для
+ * сессий, аутентифицированных через GitHub (см. [showsGithubBadge]).
+ */
+@Composable
+fun Avatar(
+    size: Dp,
+    user: User? = null,
+    modifier: Modifier = Modifier,
+    showGithubBadge: Boolean = showsGithubBadge(user)
+) {
+    val bitmap = rememberAvatarBitmap(user?.picture)
+    Box(modifier.size(size)) {
+        Box(
+            Modifier.matchParentSize().clip(CircleShape)
+                .background(Brush.linearGradient(listOf(Accent, Color(0xFF6B3FD4))))
+                .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "Аватар",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.matchParentSize()
+                )
+            } else {
+                Icon(Icons.Rounded.Person, "Аватар", Modifier.size(size * .65f), Color.White)
+            }
+        }
+        if (showGithubBadge) {
+            val badge = (size * 0.36f).coerceIn(18.dp, 30.dp)
+            GitHubBadge(
+                modifier = Modifier.align(Alignment.BottomEnd).offset(x = 2.dp, y = 2.dp),
+                size = badge
+            )
+        }
+    }
+}
 
 @Composable
 fun AccountHeader(user: User?, onAccount: () -> Unit) {
@@ -229,7 +290,12 @@ fun AccountHeader(user: User?, onAccount: () -> Unit) {
             fontSize = 44.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic
         ))
         Text("ZanshinDesk", Modifier.padding(start = 14.dp).weight(1f), Color.White, 23.sp)
-        Avatar(52.dp)
+        // Нажатие на аватар открывает страницу аккаунта.
+        Avatar(
+            size = 52.dp,
+            user = user,
+            modifier = Modifier.pressable(onClick = onAccount)
+        )
     }
     Row(Modifier.pressable(onClick = onAccount).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
