@@ -112,11 +112,24 @@ class HttpTransport(baseUrl: String) {
         .toHttpUrlOrNull()
         ?: throw IllegalArgumentException("Некорректный адрес backend: $baseUrl")
 
-    fun url(path: String) = base.newBuilder().addPathSegments(path.trimStart('/')).build()
+    fun url(path: String): okhttp3.HttpUrl {
+        val trimmed = path.trim()
+        val queryIndex = trimmed.indexOf('?')
+        val rawPath = if (queryIndex >= 0) trimmed.substring(0, queryIndex) else trimmed
+        val rawQuery = if (queryIndex >= 0) trimmed.substring(queryIndex + 1) else null
+        return base.newBuilder()
+            .addPathSegments(rawPath.trimStart('/'))
+            .apply { if (!rawQuery.isNullOrEmpty()) encodedQuery(rawQuery) }
+            .build()
+    }
 
-    fun wsUrl(path: String) = url(path).newBuilder()
-        .scheme(if (base.isHttps) "wss" else "ws")
-        .build()
+    /**
+     * URL для OkHttp WebSocket API. HttpUrl поддерживает только http/https
+     * (ws/wss он отклоняет с IllegalArgumentException); OkHttp сам выполняет
+     * WebSocket-upgrade и использует TLS для https, то есть https -> wss,
+     * http -> ws. Путь, query-параметры и порт base сохраняются.
+     */
+    fun wsUrl(path: String): okhttp3.HttpUrl = url(path)
 
     fun execute(request: Request): String {
         client.newCall(request).execute().use { response ->
@@ -338,11 +351,18 @@ class BackendApi(
             } catch (e: AccessTokenRejectedException) {
                 try {
                     auth.refreshAfterRejection(e.rejectedToken)
-                } catch (_: IOException) {
-                    // Сеть недоступна — повторим с паузой; сессия не сбрасывается.
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Сеть недоступна или refresh временно не удался — повторим с паузой;
+                    // успешная сессия при этом не сбрасывается.
                 }
             } catch (_: IOException) {
                 // Обрыв связи или штатное закрытие сокета — переподключаемся.
+            } catch (_: Exception) {
+                // Любая неожиданная ошибка WebSocket-клиента (например, Runtime
+                // exception при создании сокета) не должна ронять приложение или
+                // отменять OAuth-сессию: переподключаемся с нарастающей паузой.
             }
 
             val delayMs = minOf(15_000L, 1_000L shl attempt.coerceIn(0, 4))

@@ -13,7 +13,7 @@ use crate::validation::normalize_email;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const USER_AGENT: &str = "ZanshinDesk-Backend/0.6.0";
+const USER_AGENT: &str = "ZanshinDesk-Backend/0.6.1";
 const GITHUB_SCOPE: &str = "read:user user:email";
 
 /// Normalized, provider-verified profile. Only values returned by the provider's

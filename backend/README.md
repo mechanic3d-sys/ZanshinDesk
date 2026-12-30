@@ -1,4 +1,4 @@
-# ZanshinDesk Backend 0.6.0
+# ZanshinDesk Backend 0.6.1
 
 Rust/Axum/PostgreSQL backend ZanshinDesk: единый аккаунт, вход через Яндекс ID, GitHub,
 одноразовый код на email и совместимый Google Sign-In, привязка компьютеров и статус

@@ -1,6 +1,7 @@
-# ZanshinDesk 0.6.0 — Multi-Provider Authentication
+# ZanshinDesk 0.6.1 — Multi-Provider Authentication + Android WebSocket hotfix
 
-Версия 0.6.0 развивает ZanshinDesk 0.5.0: вход больше не зависит от Google.
+Версия 0.6.1 — патч-релиз 0.6.0: исправлен критический Android crash
+`IllegalArgumentException: unexpected scheme: wss` в `HttpTransport.wsUrl()`.
 Пользователь входит через **Яндекс ID**, **GitHub** или **одноразовый код на электронную почту**
 и попадает в **один аккаунт ZanshinDesk** со всеми своими компьютерами. Google остаётся
 дополнительным совместимым способом входа для существующих аккаунтов 0.5.0.
@@ -8,7 +9,7 @@
 ```
 Android Client  <── HTTPS / WSS ──>  Backend (Rust, Axum)  <── HTTPS / WSS ──>  Windows Host
   source/ZanshinDesk                  │  PostgreSQL + SQLx                          host/ (диагностический
-  Compose UI 0.5.0 +                  │  Yandex ID / GitHub / SMTP / Google         тестовый CLI)
+  Compose UI 0.6.1 +                  │  Yandex ID / GitHub / SMTP / Google         тестовый CLI)
   OAuth via Custom Tabs               ▼
   + Email OTP UI                     Yandex ID, GitHub, SMTP-сервер
 ```
@@ -17,19 +18,19 @@ Android Client  <── HTTPS / WSS ──>  Backend (Rust, Axum)  <── HTTPS
 
 | Папка | Назначение |
 |---|---|
-| `source/ZanshinDesk` | Android-приложение (Compose, Kotlin 2.0.21, AGP 8.7.3, версия **0.6.0 / versionCode 6**) |
+| `source/ZanshinDesk` | Android-приложение (Compose, Kotlin 2.0.21, AGP 8.7.3, версия **0.6.1 / versionCode 7**) |
 | `backend` | Rust backend: Axum 0.8, Tokio, PostgreSQL, SQLx 0.8, Serde, JWT + refresh-сессии, OAuth 2.0 (PKCE), SMTP |
 | `host` | **Диагностический тестовый Host CLI**, а не готовая программа для Windows (не изменялся с 0.5.0) |
-| `.github/workflows/apk.yml` | Сборка Debug APK (Java 17, Gradle 8.9, `assembleDebug`, artifact `ZanshinDesk-debug`) |
+| `.github/workflows/apk.yml` | JVM unit-тесты (`testDebugUnitTest`) и сборка Debug APK (Java 17, Gradle 8.9, artifact `ZanshinDesk-debug`) |
 | `.github/workflows/backend.yml` | CI: `cargo fmt`, `cargo check`, `cargo test` с PostgreSQL 17 |
 
 > **Честно о проверке.** В среде разработки реально запускались: `cargo fmt --check`,
 > `cargo check --all-targets --locked`, `cargo test --locked` с настоящим PostgreSQL 17 —
 > **55 тестов пройдено** (30 unit + 6 API + 3 Google verifier + 4 SMTP + 12 multi-provider),
 > включая миграцию реальной схемы 0.5.0 → 0.6.0 и OAuth-потоки против локальных mock-серверов
-> Яндекса/GitHub, а также SMTP против локального mock-сервера. Android `assembleDebug`
-> собран локально (Gradle 8.9, JDK 21, Android SDK 35) — **BUILD SUCCESSFUL**. `host/`
-> компилируется без изменений.
+> Яндекса/GitHub, а также SMTP против локального mock-сервера. Android: `gradle testDebugUnitTest`
+> — **8 тестов пройдено** (URL/WebSocket/reconnect/cancel/сессия), `gradle assembleDebug` —
+> **BUILD SUCCESSFUL** (Gradle 8.9, JDK 21, Android SDK 35). `host/` компилируется без изменений.
 >
 > **Что НЕ проверялось живьём:** реальный вход через настоящие Яндекс ID и GitHub, реальная
 > доставка письма через настоящий SMTP, и работа Android-экрана входа/диплинка на физическом
@@ -37,6 +38,28 @@ Android Client  <── HTTPS / WSS ──>  Backend (Rust, Axum)  <── HTTPS
 > устройство — в среде разработки их нет. Все перечисленные потоки проверены только на
 > mock-серверах и unit/integration-тестами; заявлять их «рабочими в бою» без вашей настройки
 > нельзя. GitHub Actions workflows написаны, но в GitHub не запускались.
+
+---
+
+## 0.6.1 — исправление Android WebSocket
+
+- **Причина crash:** `HttpTransport.wsUrl()` строил `HttpUrl` со схемой `wss`/`ws`, а
+  `okhttp3.HttpUrl.Builder.scheme()` принимает только `http`/`https` и бросает
+  `IllegalArgumentException: unexpected scheme: wss`. Исключение возникало после успешного
+  OAuth в `BackendApi.updates()`/`openUpdatesSocket()` и роняло приложение.
+- **Исправление:** `wsUrl(path)` теперь возвращает обычный `http`/`https` `HttpUrl`
+  (без изменения сигнатуры), а OkHttp WebSocket API сам выполняет upgrade: `https` → WSS,
+  `http` → WS. Путь `/api/v1/devices/ws`, query-параметры, порт и заголовок
+  `Authorization: Bearer ...` сохраняются.
+- **Устойчивость:** `BackendApi.updates()` перехватывает любые не-cancellation ошибки
+  WebSocket-клиента (включая неожиданные runtime exceptions), переподключается с прежней
+  нарастающей паузой и не меняет OAuth-сессию; `ComputerRepository.observeUpdates()` также
+  не пробрасывает неожиданные сбои в UI и сохраняет уже загруженный список. Отмена корутины
+  по-прежнему отменяет сокет через `awaitClose` и не запускает переподключение.
+- **Версии:** Android `versionCode = 7`, `versionName = "0.6.1"`; backend package `0.6.1`
+  (функциональность и API не менялись). Добавлены Android unit-тесты
+  `ApiWebSocketTest` (8 тестов, JUnit 4 + OkHttp MockWebServer), в `apk.yml` добавлен шаг
+  `testDebugUnitTest`.
 
 ---
 
@@ -770,9 +793,31 @@ curl http://127.0.0.1:8080/api/v1/auth/providers
 
 ---
 
-## 8. Android 0.6.0
+## 8. Android 0.6.1
 
-### 8.1. Изменения
+### 8.0. Исправление WebSocket в 0.6.1
+
+- `Api.kt` — `HttpTransport.url()` корректно отделяет query-часть и сохраняет её через
+  `encodedQuery()`; `HttpTransport.wsUrl(path)` больше не выставляет `ws`/`wss` в `HttpUrl`,
+  а возвращает `http`/`https` URL для OkHttp WebSocket API (TLS для `https` даёт WSS).
+  Публичная сигнатура `wsUrl(path)` не изменилась.
+- `BackendApi.updates()` — после `CancellationException` перехватываются
+  `AccessTokenRejectedException`, `IOException` и прочие `Exception` (например, ошибка
+  создания сокета), после чего выполняется переподключение с паузой 1→2→4→8→15 с.
+  Ошибка сокета не вызывает `signOut`, не очищает `SessionStore` и не отменяет OAuth-сессию.
+- `openUpdatesSocket()` — без изменений контракта: URL `/api/v1/devices/ws`, заголовок
+  `Authorization: Bearer <accessToken>`, JSON-массив `Computer`; отмена коллектора
+  закрывает сокет через `socket.cancel()` в `awaitClose`.
+- `Computers.kt` — `observeUpdates()` перехватывает неожиданные `Exception` (кроме
+  `CancellationException`), не роняет `viewModelScope` и не стирает уже загруженный список.
+- `ApiWebSocketTest.kt` (новый) — 8 JVM unit-тестов: HTTP→http, HTTPS→https, путь/порт/query,
+  `Authorization`, реальное WebSocket-подключение через MockWebServer, переподключение после
+  HTTP 503, сохранение OAuth-сессии при сбое сокета, отмена корутины и закрытие сокета,
+  устойчивость `ComputerRepository`.
+- `app/build.gradle.kts` — `versionCode = 7`, `versionName = "0.6.1"`,
+  `testImplementation` JUnit 4.13.2 и OkHttp MockWebServer 4.12.0.
+
+### 8.1. Изменения 0.6.0
 
 - `AuthFlows.kt` (новый): `AuthMode`, `PendingOAuth`, `ProvidersState`, `IdentitiesState`,
   `AuthNotice`, `EmailFlowState` (EnterEmail/EnterCode), `UnlinkDialogState`, `providerTitle`,
@@ -815,9 +860,9 @@ curl http://127.0.0.1:8080/api/v1/auth/providers
 - `HomeContent.kt`: подсказка входа обновлена на «Яндекс, GitHub или почту».
 - `AndroidManifest.xml`: `MainActivity` `launchMode="singleTask"`, intent-filter
   `VIEW/DEFAULT/BROWSABLE` для `zanshindesk://auth/callback`.
-- `app/build.gradle.kts`: `versionCode = 6`, `versionName = "0.6.0"`,
-  `androidx.browser:browser:1.8.0`; `ZANSHIN_BACKEND_URL`/`ZANSHIN_GOOGLE_WEB_CLIENT_ID`
-  сохранены.
+- `app/build.gradle.kts`: `versionCode = 7`, `versionName = "0.6.1"`,
+  `androidx.browser:browser:1.8.0`, тестовые зависимости JUnit/MockWebServer;
+  `ZANSHIN_BACKEND_URL`/`ZANSHIN_GOOGLE_WEB_CLIENT_ID` сохранены.
 
 ### 8.2. Поведение при сбоях и граничные случаи
 
@@ -843,6 +888,12 @@ curl http://127.0.0.1:8080/api/v1/auth/providers
 - **Процесс убит, пока пользователь в браузере**: pending-поток хранится только в памяти
   ViewModel, поэтому после холодного старта deep link даст «Ссылка входа устарела. Начните
   вход заново.» — нужно повторить вход.
+- **Сбой WebSocket-подключения** (HTTP 503, обрыв, ошибка handshake, сетевая ошибка):
+  `updates()` переподключается с нарастающей паузой, не роняет приложение и не отменяет
+  успешную OAuth-сессию; уже загруженный список устройств остаётся в UI.
+- **Отмена корутины** (уход с экрана, смена аккаунта): `callbackFlow` закрывает сокет через
+  `socket.cancel()` в `awaitClose`, `CancellationException` пробрасывается и не приводит
+  к переподключению.
 - **Прежние механизмы 0.5.0** (single-flight refresh при 401/4001, смена аккаунта,
   WebSocket-переподключение, очистка сессии) работают без изменений.
 
@@ -850,6 +901,7 @@ curl http://127.0.0.1:8080/api/v1/auth/providers
 
 ```bash
 cd source/ZanshinDesk
+gradle testDebugUnitTest --stacktrace --no-daemon
 gradle assembleDebug \
   -PZANSHIN_BACKEND_URL=http://10.0.2.2:8080 \
   -PZANSHIN_GOOGLE_WEB_CLIENT_ID=<опционально>
@@ -875,7 +927,8 @@ UI, стриминга и защищённого хранилища токена
 ### 10.1. `apk.yml`
 
 - `ubuntu-latest`, Java 17 (Temurin), Gradle 8.9 (`gradle/actions/setup-gradle@v4`).
-- `gradle assembleDebug --stacktrace --no-daemon` в `source/ZanshinDesk`.
+- `gradle testDebugUnitTest --stacktrace --no-daemon`, затем
+  `gradle assembleDebug --stacktrace --no-daemon` в `source/ZanshinDesk`.
 - Артефакт `ZanshinDesk-debug`:
   `source/ZanshinDesk/app/build/outputs/apk/debug/app-debug.apk`, `if-no-files-found: error`.
 - Необязательные repository **Variables** (Settings → Secrets and variables → Actions →
@@ -914,6 +967,7 @@ UI, стриминга и защищённого хранилища токена
 | `cargo check --all-targets --locked --offline` (backend) | Пройдено |
 | `cargo test --locked --offline` (backend, реальный `DATABASE_URL`) | **55 тестов пройдено, 0 упало** |
 | `cargo check --locked --offline` (host) | Пройдено |
+| `gradle testDebugUnitTest` (Android JVM, MockWebServer) | **8 тестов пройдено, 0 упало** |
 | `gradle assembleDebug` (Gradle 8.9, JDK 21, Android SDK 35) | **BUILD SUCCESSFUL**, Debug APK собран |
 | Реальные входы Яндекс/GitHub, реальный SMTP, Android на устройстве | **Не проверялись** (нет credentials/устройства) |
 | GitHub Actions workflows | **Не запускались** в GitHub |
@@ -966,6 +1020,31 @@ UI, стриминга и защищённого хранилища токена
       host-credential, pairing-код и refresh-сессия сохранены; создана identity `google`;
       повторный Google-вход находит тот же `user_id`.
 
+### Состав 8 Android-тестов (0.6.1)
+
+`ApiWebSocketTest.kt` (JVM unit-тесты, JUnit 4 + OkHttp MockWebServer):
+
+1. `wsUrl_httpBase_usesHttpSchemeAndPreservesPathQueryAndPort` — HTTP base даёт `http`-URL
+   (не `ws`), сохраняет путь, порт и query-параметры (включая percent-encoding).
+2. `wsUrl_httpsBase_usesHttpsSchemeAndPreservesPathQueryAndPort` — HTTPS base даёт `https`-URL
+   (не `wss`), сохраняет путь, порт и query.
+3. `wsUrl_acceptsAuthorizationHeaderAndKeepsQuery` — из `wsUrl` собирается `Request` с
+   `Authorization: Bearer ...`, путь и query на месте.
+4. `updates_connectsOverWebSocket_emitsDevicesAndCancelsSocket` — реальное WebSocket-соединение
+   через MockWebServer, проверка пути `/api/v1/devices/ws` и заголовка Authorization, приём
+   JSON-списка устройств; отмена `first()` закрывает сокет.
+5. `updates_reconnectsAfterHandshakeFailure_andRepeatsAuthHeader` — первый handshake получает
+   HTTP 503, после паузы 1 с открывается второй сокет; оба запроса идут на
+   `/api/v1/devices/ws` с тем же `Authorization`, список устройств доставляется.
+6. `websocketFailure_doesNotCancelOAuthSession_and_cancelStopsReconnect` — после успешного
+   `adoptSession` сбой WebSocket (503) не сбрасывает `AuthState.SignedIn` и `SessionStore`;
+   отмена коллектора останавливает переподключения.
+7. `cancellingUpdates_closesOpenWebSocketAndDoesNotReconnect` — отмена корутины при открытом
+   сокете завершается быстро, сервер видит закрытие, новых подключений нет.
+8. `computerRepository_observeUpdates_doesNotPropagateUnexpectedFailure` — неожиданное
+   `IllegalStateException` из `updates()` не всплывает из `observeUpdates()` и не стирает
+   уже загруженный список устройств.
+
 ### Что НЕ проверено
 
 - Настоящие Яндекс ID и GitHub: не создавались OAuth-приложения и не выполнялся живой
@@ -976,7 +1055,8 @@ UI, стриминга и защищённого хранилища токена
   ошибки); поведение конкретного провайдера (rate limits, TLS-сертификаты, app passwords)
   не проверялось.
 - Android-приложение на устройстве/эмуляторе: Custom Tabs, deep link, экран входа/привязки,
-  email-диалог — проверены только компиляцией (`assembleDebug`); UI-тестов и live-прогона нет.
+  email-диалог и реальный WebSocket до backend — проверены компиляцией (`assembleDebug`) и
+  JVM-тестами (`testDebugUnitTest`); UI-тестов и live-прогона на устройстве нет.
 - GitHub Actions не запускались на GitHub.
 
 ---
@@ -985,8 +1065,8 @@ UI, стриминга и защищённого хранилища токена
 
 ### Реализовано и проверено тестами/сборкой
 
-- Backend 0.6.0: единая модель аккаунта `users + auth_identities`, аддитивная миграция
-  0.5.0 → 0.6.0 без потери пользователей/компьютеров/сессий.
+- Backend 0.6.1: единая модель аккаунта `users + auth_identities`, аддитивная миграция
+  0.5.0 → 0.6.0 без потери пользователей/компьютеров/сессий; API 0.6.0 не изменён.
 - Яндекс ID OAuth 2.0 (PKCE, state, серверный обмен, профиль) — на mock-сервере.
 - GitHub OAuth (state, серверный обмен, `/user`, `/user/emails`, verified email, числовой id) —
   на mock-сервере.
@@ -997,10 +1077,13 @@ UI, стриминга и защищённого хранилища токена
 - Единые сессии ZanshinDesk для всех провайдеров: JWT + rotating refresh, replay detection,
   logout, `/auth/me`.
 - Google-совместимость 0.5.0 и миграция legacy-аккаунтов.
-- Android: все экраны и логика 0.6.0 написаны, проект собирается в Debug APK; дизайн 0.5.0
-  сохранён; Custom Tabs + deep link + email-диалог + управление способами входа.
+- Android 0.6.1: все экраны и логика 0.6.0 сохранены, проект собирается в Debug APK;
+  дизайн 0.5.0 сохранён; Custom Tabs + deep link + email-диалог + управление способами входа.
+  Исправлен WebSocket URL (http/https вместо ws/wss), сбой сокета не роняет приложение и не
+  отменяет OAuth-сессию; 8 JVM-тестов проходят.
 - `host/` и прежние API устройств/pairing/presence не сломаны.
-- Workflows `apk.yml` и `backend.yml`, `.env.example`, `docker-compose.yml`, README.
+- Workflows `apk.yml` (unit-тесты + сборка APK) и `backend.yml`, `.env.example`,
+  `docker-compose.yml`, README.
 
 ### Требует ваших внешних данных (не может быть проверено здесь)
 
@@ -1010,7 +1093,7 @@ UI, стриминга и защищённого хранилища токена
 - HTTPS-домен/туннель для backend, чтобы провайдеры приняли callback.
 - Устройство/эмулятор Android для живой проверки входа и deep link.
 
-### Не реализовано в 0.6.0 (вне объёма)
+### Не реализовано в 0.6.x (вне объёма)
 
 - Удалённое управление/стриминг экрана, production Windows Host, push-уведомления,
   горизонтальное масштабирование (in-memory Hub/rate limiter), веб-кабинет, 2FA,
@@ -1018,7 +1101,30 @@ UI, стриминга и защищённого хранилища токена
 
 ---
 
-## 13. Новые и изменённые файлы 0.6.0
+## 13. Новые и изменённые файлы
+
+### 0.6.1
+
+Новые:
+
+- `source/ZanshinDesk/app/src/test/java/com/zanshin/desk/ApiWebSocketTest.kt` — 8 JVM-тестов
+  URL/WebSocket/переподключения/отмены/OAuth-сессии.
+
+Изменённые:
+
+- `source/ZanshinDesk/app/src/main/java/com/zanshin/desk/Api.kt` — `HttpTransport.url()`
+  (query), `HttpTransport.wsUrl()` (http/https вместо ws/wss), `BackendApi.updates()`
+  (перехват не-cancellation ошибок сокета без отмены сессии).
+- `source/ZanshinDesk/app/src/main/java/com/zanshin/desk/Computers.kt` — `observeUpdates()`
+  не пробрасывает неожиданные `Exception` и сохраняет загруженный список.
+- `source/ZanshinDesk/app/build.gradle.kts` — версия 0.6.1 / versionCode 7, JUnit 4 и
+  OkHttp MockWebServer для тестов.
+- `backend/Cargo.toml`, `backend/Cargo.lock`, `backend/src/{main,oauth,google}.rs` — только
+  версия пакета/User-Agent 0.6.1; логика и API не менялись.
+- `backend/README.md`, `.github/workflows/apk.yml` (шаг `testDebugUnitTest`),
+  `.github/workflows/backend.yml`, `docker-compose.yml`, `README.md`.
+
+### 0.6.0
 
 Новые:
 
@@ -1042,5 +1148,6 @@ UI, стриминга и защищённого хранилища токена
 - `.github/workflows/backend.yml`, `.github/workflows/apk.yml`
 - `docker-compose.yml`, `README.md`
 
-Не изменялись: `host/`, `Background.kt`, `Computers.kt`, `Remote.kt`, `backend/src/{devices,hosts,hub,maintenance,rate_limit,google,error}.rs`,
+Не изменялись в 0.6.0: `host/`, `Background.kt`, `Computers.kt`, `Remote.kt`,
+`backend/src/{devices,hosts,hub,maintenance,rate_limit,google,error}.rs`,
 `backend/src/google.rs`, `backend/migrations/20261229000001_init.sql`.

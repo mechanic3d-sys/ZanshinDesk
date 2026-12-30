@@ -101,9 +101,10 @@ class ComputerRepository(private val api: DeviceApi) {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: IOException) {
+        } catch (e: Exception) {
             // Ошибки сокета обычно переподключаются внутри api.updates(); сюда
-            // попадают только неожиданные сбои. Не стираем уже загруженный список.
+            // попадают только неожиданные сбои. Не роняем приложение и не стираем
+            // уже загруженный список (в том числе после успешного OAuth-входа).
             if (myGeneration == generation && _state.value !is ComputersState.Content) {
                 _state.value = ComputersState.Error(friendlyNetworkMessage(e))
             }

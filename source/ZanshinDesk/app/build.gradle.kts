@@ -19,8 +19,8 @@ android {
         applicationId = "com.zanshin.desk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.6.0"
+        versionCode = 7
+        versionName = "0.6.1"
 
         // ZANSHIN_BACKEND_URL and ZANSHIN_GOOGLE_WEB_CLIENT_ID can be supplied through
         // Gradle properties (-P...) or environment variables. They are not secrets.
@@ -74,4 +74,7 @@ dependencies {
 
     // Session tokens are encrypted at rest with an Android Keystore master key.
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

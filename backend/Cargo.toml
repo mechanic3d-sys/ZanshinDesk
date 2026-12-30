@@ -1,6 +1,6 @@
 [package]
 name = "zanshin-backend"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "ZanshinDesk backend: multi-provider accounts (Yandex, GitHub, Email OTP, Google), device pairing and host presence"
 license = "MIT"

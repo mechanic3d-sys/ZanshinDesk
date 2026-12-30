@@ -67,7 +67,7 @@ impl GoogleJwksVerifier {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
-            .user_agent("ZanshinDesk-Backend/0.5.0")
+            .user_agent("ZanshinDesk-Backend/0.6.1")
             .build()
             .map_err(|error| {
                 AppError::Internal(anyhow::Error::new(error).context("build HTTP client for JWKS"))

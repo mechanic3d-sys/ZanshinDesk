@@ -27,7 +27,7 @@ jobs:
       # JWT_SECRET, PAIRING_CODE_PEPPER, real OAuth client IDs) are NEVER stored here,
       # in repository Variables or in logs: they belong only in GitHub Secrets for
       # deployment and in the deployment platform's secret store.
-      # All 0.6.0 provider tests (Yandex/GitHub OAuth, SMTP, email OTP, linking,
+      # All multi-provider tests (Yandex/GitHub OAuth, SMTP, email OTP, linking,
       # migration) run against local mock servers and never need real credentials.
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       JWT_SECRET: ci-only-jwt-secret-0123456789-0123456789-abcdef
