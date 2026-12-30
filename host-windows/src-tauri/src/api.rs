@@ -112,7 +112,10 @@ pub async fn register(
     let body: Value = response.json().await.map_err(|_| invalid())?;
     Ok(Session {
         server: server.to_string(),
-        computer_name: body["computer"]["name"].as_str().unwrap_or(name).to_string(),
+        computer_name: body["computer"]["name"]
+            .as_str()
+            .unwrap_or(name)
+            .to_string(),
         host_token: body["hostToken"].as_str().ok_or_else(invalid)?.to_string(),
     })
 }
@@ -161,7 +164,10 @@ mod tests {
     #[test]
     fn websocket_url_follows_server_scheme() {
         let secure = parse_server("https://desk.example.com").unwrap();
-        assert_eq!(ws_endpoint(&secure), "wss://desk.example.com/api/v1/host/ws");
+        assert_eq!(
+            ws_endpoint(&secure),
+            "wss://desk.example.com/api/v1/host/ws"
+        );
         let local = parse_server("http://localhost:8080").unwrap();
         assert_eq!(ws_endpoint(&local), "ws://localhost:8080/api/v1/host/ws");
     }
