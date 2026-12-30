@@ -1,0 +1,48 @@
+# Optional local stack: PostgreSQL 17 + ZanshinDesk backend (0.6.0).
+#
+# 1. cp backend/.env.example backend/.env  (fill DATABASE_URL, JWT_SECRET, PAIRING_CODE_PEPPER;
+#    optionally YANDEX_*, GITHUB_*, SMTP_* and GOOGLE_CLIENT_ID - see README)
+# 2. export POSTGRES_PASSWORD='change-me'
+# 3. docker compose up --build
+#
+# The database password is supplied through POSTGRES_PASSWORD; backend/.env is used
+# for the remaining settings. DATABASE_URL below overrides the localhost URL from .env.
+# Local OAuth callback URLs registered with the providers must point at the backend
+# port published below (8080), e.g. http://localhost:8080/api/v1/auth/yandex/callback
+# (providers usually require https for production; use a tunnel/reverse proxy).
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zanshin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your shell or .env}
+      POSTGRES_DB: zanshin
+    volumes:
+      - zanshin_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zanshin -d zanshin"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgres://zanshin:${POSTGRES_PASSWORD}@db:5432/zanshin
+      BIND_ADDR: 0.0.0.0:8080
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+volumes:
+  zanshin_pgdata:
