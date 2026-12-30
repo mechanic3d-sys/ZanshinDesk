@@ -568,6 +568,28 @@ async fn pairing_codes_are_single_use_expire_and_are_replaced(pool: PgPool) {
     assert_eq!(unknown["valid"], false);
 }
 
+#[sqlx::test]
+async fn host_can_unlink_itself_and_its_token_stops_working(pool: PgPool) {
+    let app = TestApp::start(pool, test_config()).await;
+    let alice = app.login("alice-google-token").await;
+    let access = alice["accessToken"].as_str().unwrap();
+    let code = app.create_pairing_code(access).await;
+    let (status, host) = app
+        .register_host(code["code"].as_str().unwrap(), "desk")
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    let host_token = host["hostToken"].as_str().unwrap();
+
+    let (status, _) = app.delete("/api/v1/host/me", host_token).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, list) = app.get("/api/v1/computers", access).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list, json!([]));
+    let (status, body) = app.get("/api/v1/host/me", host_token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "invalid_host_token");
+}
+
 fn device<'a>(list: &'a [Value], id: &str) -> &'a Value {
     list.iter()
         .find(|pc| pc["id"] == id)

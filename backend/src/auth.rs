@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::db::{self, UserRow};
 use crate::error::{ApiJson, AppError};
 use crate::models::{
-    to_millis, AuthResponse, GoogleAuthRequest, IdentitiesResponse, LogoutRequest, RefreshRequest,
-    UserDto,
+    to_millis, AuthResponse, GithubProfileDto, GoogleAuthRequest, IdentitiesResponse,
+    LogoutRequest, RefreshRequest, UserDto,
 };
 use crate::oauth::OAuthProfile;
 use crate::security::{decode_access_token, issue_access_token, random_token, sha256_hex};
@@ -132,10 +132,40 @@ pub async fn require_user(
 /// Single place that issues ZanshinDesk sessions. Google, Yandex, GitHub and
 /// email OTP all end up here, so every provider shares the same access JWT and
 /// rotating refresh-token family format introduced in 0.5.0.
+pub async fn user_dto(
+    state: &AppState,
+    user: UserRow,
+    family_id: Uuid,
+) -> Result<UserDto, AppError> {
+    let identities = db::list_identities(&state.pool, user.id).await?;
+    let only_one = identities.len() == 1;
+    let provider = match db::session_provider(&state.pool, family_id).await? {
+        Some(provider) => Some(provider),
+        // Pre-0.7.0 session: unambiguous only with a single sign-in method.
+        None if only_one => identities.first().map(|identity| identity.provider.clone()),
+        None => None,
+    };
+    let mut dto = UserDto::from(user);
+    if provider.as_deref() == Some("github") {
+        dto.github = identities
+            .into_iter()
+            .find(|identity| identity.provider == "github")
+            .map(|identity| GithubProfileDto {
+                login: identity.provider_login,
+                name: identity.display_name,
+                avatar_url: identity
+                    .avatar_url
+                    .or_else(|| dto.picture.clone().filter(|_| only_one)),
+            });
+    }
+    dto.auth_provider = provider;
+    Ok(dto)
+}
+
 pub async fn issue_session(
     state: &AppState,
     user: UserRow,
-    auth_provider: &str,
+    provider: &str,
 ) -> Result<AuthResponse, AppError> {
     let now = Utc::now();
     let family_id = Uuid::new_v4();
@@ -156,9 +186,9 @@ pub async fn issue_session(
         user.id,
         &sha256_hex(&refresh_token),
         refresh_expires_at,
-        auth_provider,
     )
     .await?;
+    db::set_session_provider(&state.pool, family_id, provider).await?;
 
     let access_token = issue_access_token(
         &state.config.jwt_secret,
@@ -173,7 +203,7 @@ pub async fn issue_session(
         access_expires_at: to_millis(access_expires_at),
         refresh_token,
         refresh_expires_at: to_millis(refresh_expires_at),
-        user: UserDto::from(user).with_auth_provider(Some(auth_provider)),
+        user: user_dto(state, user, family_id).await?,
     })
 }
 
@@ -205,7 +235,7 @@ pub async fn google_auth(
         email_verified: true,
         name: identity.name,
         picture_url: identity.picture,
-        username: None,
+        login: None,
     };
 
     // 0.6.0: identities live in auth_identities. Existing 0.5.0 Google users
@@ -241,12 +271,8 @@ pub async fn refresh_auth(
     )
     .await?;
 
-    let (user_id, family_id, stored_provider) = match outcome {
-        db::RotateOutcome::Rotated {
-            user_id,
-            family_id,
-            auth_provider,
-        } => (user_id, family_id, auth_provider),
+    let (user_id, family_id) = match outcome {
+        db::RotateOutcome::Rotated { user_id, family_id } => (user_id, family_id),
         db::RotateOutcome::Replayed => {
             tracing::warn!("refresh token reuse detected; session family revoked");
             return Err(AppError::unauthorized(
@@ -268,10 +294,6 @@ pub async fn refresh_auth(
             "Аккаунт не найден. Войдите снова.",
         ));
     };
-    let auth_provider = match stored_provider {
-        Some(provider) => Some(provider),
-        None => db::session_auth_provider(&state.pool, family_id, user_id).await?,
-    };
 
     let access_expires_at = now
         + Duration::from_std(state.config.access_token_ttl).map_err(|error| {
@@ -290,7 +312,7 @@ pub async fn refresh_auth(
         access_expires_at: to_millis(access_expires_at),
         refresh_token: new_refresh_token,
         refresh_expires_at: to_millis(refresh_expires_at),
-        user: UserDto::from(user).with_auth_provider(auth_provider.as_deref()),
+        user: user_dto(&state, user, family_id).await?,
     }))
 }
 
@@ -313,10 +335,7 @@ pub async fn me(
     let row = db::get_user(&state.pool, user.user_id)
         .await?
         .ok_or_else(|| AppError::not_found("user_not_found", "Пользователь не найден."))?;
-    let provider = db::session_auth_provider(&state.pool, user.family_id, user.user_id).await?;
-    Ok(Json(
-        UserDto::from(row).with_auth_provider(provider.as_deref()),
-    ))
+    Ok(Json(user_dto(&state, row, user.family_id).await?))
 }
 
 /// Shared helper for every endpoint that returns the caller's linked sign-in methods.

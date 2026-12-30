@@ -11,10 +11,18 @@ pub struct UserDto {
     pub name: String,
     pub email: String,
     pub picture: Option<String>,
-    /// Public GitHub login/handle when a GitHub identity is linked (display only).
-    pub github_username: Option<String>,
-    /// Provider that authenticated the current session: google, yandex, github or email.
+    /// Sign-in method of the current session; `None` when it cannot be known.
     pub auth_provider: Option<String>,
+    /// Present only for sessions signed in with GitHub.
+    pub github: Option<GithubProfileDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubProfileDto {
+    pub login: Option<String>,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 impl From<UserRow> for UserDto {
@@ -24,16 +32,9 @@ impl From<UserRow> for UserDto {
             name: row.name,
             email: row.email,
             picture: row.picture_url,
-            github_username: row.github_login,
             auth_provider: None,
+            github: None,
         }
-    }
-}
-
-impl UserDto {
-    pub fn with_auth_provider(mut self, provider: Option<&str>) -> Self {
-        self.auth_provider = provider.map(ToOwned::to_owned);
-        self
     }
 }
 

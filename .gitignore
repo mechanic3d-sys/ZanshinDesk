@@ -8,9 +8,6 @@ host-token.json
 # Rust
 backend/target/
 host/target/
-host/desktop/core/target/
-host/desktop/src-tauri/target/
-host/desktop/src-tauri/gen/
 
 # Android / Gradle
 source/ZanshinDesk/.gradle/
@@ -23,3 +20,7 @@ source/ZanshinDesk/.idea/
 # Misc
 .DS_Store
 Thumbs.db
+
+# Windows Host
+host-windows/src-tauri/target/
+host-windows/src-tauri/gen/

@@ -22,16 +22,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class GithubProfile(val login: String? = null, val name: String? = null, val avatarUrl: String? = null)
+
+@Serializable
 data class User(
     val id: String,
     val name: String,
     val email: String,
     val picture: String? = null,
-    /** Публичный GitHub login (например, `octocat`); не токен и не секрет. */
-    val githubUsername: String? = null,
-    /** Провайдер, которым authenticate-нута текущая сессия: github, yandex, email, google. */
-    val authProvider: String? = null
+    val authProvider: String? = null,
+    val github: GithubProfile? = null
 )
+
+/** Профиль GitHub, только если текущая сессия открыта через GitHub. */
+val User.githubSession: GithubProfile? get() = github.takeIf { authProvider == "github" }
 
 @Serializable
 data class AuthProviders(
@@ -104,13 +108,6 @@ interface AuthRepository {
 
     /** Сохраняет сессию, полученную после OAuth- или email-входа. */
     suspend fun adoptSession(response: AuthResponse)
-
-    /**
-     * Обновляет профиль (имя, аватар, GitHub username, способ входа) в уже
-     * сохранённой сессии, не меняя токены. Используется после `/auth/me`
-     * и после привязки GitHub, чтобы не запускать повторный OAuth.
-     */
-    suspend fun updateProfile(user: User) {}
 
     /** Сбрасывает прежнюю ошибку входа, когда пользователь выбирает другой способ. */
     fun clearError()
@@ -285,19 +282,6 @@ class BackendAuthRepository(
             session.set(stored)
             store.save(stored)
             _state.value = AuthState.SignedIn(stored.user)
-        }
-    }
-
-    override suspend fun updateProfile(user: User) {
-        refreshMutex.withLock {
-            val current = session.get() ?: return@withLock
-            // Профиль применяется только к тому же пользователю и не трогает токены.
-            if (current.user.id != user.id) return@withLock
-            if (current.user == user) return@withLock
-            val updated = current.copy(user = user)
-            session.set(updated)
-            store.save(updated)
-            _state.value = AuthState.SignedIn(user)
         }
     }
 

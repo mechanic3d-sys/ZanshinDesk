@@ -238,10 +238,6 @@ class BackendApi(
     suspend fun fetchComputers(): List<Computer> =
         HttpJson.decodeFromString(authorizedExecute("GET", "/api/v1/computers"))
 
-    /** Актуальный профиль текущего пользователя: имя, аватар, GitHub login, способ входа. */
-    suspend fun me(): User =
-        HttpJson.decodeFromString(authorizedExecute("GET", "/api/v1/auth/me"))
-
     suspend fun createPairingCode(): PairingCode =
         HttpJson.decodeFromString(authorizedExecute("POST", "/api/v1/pairing-codes"))
 

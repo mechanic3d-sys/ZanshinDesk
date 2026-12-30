@@ -126,6 +126,21 @@ pub async fn host_me(
     Ok(Json(ComputerDto::from(computer)))
 }
 
+/// Lets a Host remove its own computer from the account. The computer and owner
+/// ids come from the host token, never from the request.
+pub async fn host_unlink(
+    State(state): State<AppState>,
+    Extension(host): Extension<HostPrincipal>,
+) -> Result<StatusCode, AppError> {
+    if let Some(owner_id) =
+        db::delete_computer(&state.pool, host.owner_id, host.computer_id).await?
+    {
+        state.hub.kick(host.computer_id).await;
+        state.hub.notify_owner(owner_id);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn host_heartbeat(
     State(state): State<AppState>,
     Extension(host): Extension<HostPrincipal>,

@@ -270,9 +270,6 @@ pub async fn verify_email_code_handler(
                 &email,
                 Some(&email),
                 true,
-                None,
-                None,
-                None,
             )
             .await?
             {

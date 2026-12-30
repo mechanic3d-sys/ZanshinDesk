@@ -25,9 +25,8 @@ pub struct OAuthProfile {
     pub email_verified: bool,
     pub name: Option<String>,
     pub picture_url: Option<String>,
-    /// Provider login/handle (for GitHub this is the public `login`, e.g. `octocat`).
-    /// Never a token or secret; persisted only for profile display in the client.
-    pub username: Option<String>,
+    /// Provider handle (GitHub `login`).
+    pub login: Option<String>,
 }
 
 #[async_trait]
@@ -312,11 +311,10 @@ impl OAuthProvider for YandexOAuthProvider {
             (None, Some(last)) => Some(last),
             (None, None) => None,
         };
-        let login = clean_optional(info.login, 100);
         let name = clean_optional(info.display_name, 100)
             .or_else(|| clean_optional(info.real_name, 100))
             .or(first_last)
-            .or_else(|| login.clone());
+            .or_else(|| clean_optional(info.login, 100));
 
         let picture_url = if info.is_avatar_empty == Some(true) {
             None
@@ -332,7 +330,7 @@ impl OAuthProvider for YandexOAuthProvider {
             email_verified,
             name,
             picture_url: clean_picture(picture_url),
-            username: login,
+            login: None,
         })
     }
 }
@@ -546,7 +544,7 @@ impl OAuthProvider for GithubOAuthProvider {
             email_verified,
             name,
             picture_url: clean_picture(user.avatar_url),
-            username: login,
+            login,
         })
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "zanshin-test-host"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2021"
 description = "Minimal diagnostic test Host for ZanshinDesk backend development. NOT the production Windows Host."
 license = "MIT"

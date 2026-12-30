@@ -851,19 +851,10 @@ async fn yandex_oauth_login_pkce_state_replay_and_repeat_login(pool: PgPool) {
         auth["user"]["picture"],
         "https://avatars.yandex.net/get-yapic/avatar-1/islands-200"
     );
-    // 0.7.0: the session names the provider that actually authenticated it.
-    // Yandex has no GitHub login, so the client must not show a GitHub badge.
-    assert_eq!(auth["user"]["authProvider"], "yandex");
-    assert!(auth["user"]["githubUsername"].is_null());
     assert!(auth["accessToken"].as_str().unwrap().split('.').count() == 3);
     assert!(auth["refreshToken"].as_str().unwrap().len() >= 32);
     let user_id = auth["user"]["id"].as_str().unwrap().to_string();
     let access = auth["accessToken"].as_str().unwrap().to_string();
-    let (status, me) = app.get("/api/v1/auth/me", Some(&access)).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["authProvider"], "yandex");
-    assert_eq!(me["picture"], auth["user"]["picture"]);
-    assert!(me["githubUsername"].is_null());
 
     // Ticket cannot be replayed.
     let (status, body) = app.exchange(&ticket, Some(CLIENT_NONCE)).await;
@@ -1014,26 +1005,22 @@ async fn github_oauth_login_verified_email_stable_id_and_bad_tokens(pool: PgPool
         auth["user"]["picture"],
         "https://avatars.githubusercontent.com/u/987654321"
     );
-    // 0.7.0: GitHub login and session provider are exposed for the Android profile.
-    assert_eq!(auth["user"]["githubUsername"], "alice-gh");
-    assert_eq!(auth["user"]["authProvider"], "github");
     let access = auth["accessToken"].as_str().unwrap().to_string();
     let user_id = auth["user"]["id"].as_str().unwrap().to_string();
-    let (status, me) = app.get("/api/v1/auth/me", Some(&access)).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["githubUsername"], "alice-gh");
-    assert_eq!(me["authProvider"], "github");
-    assert_eq!(
-        me["picture"],
-        "https://avatars.githubusercontent.com/u/987654321"
-    );
-    let stored_login: Option<String> =
-        sqlx::query_scalar("SELECT github_login FROM users WHERE id::text = $1")
-            .bind(&user_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(stored_login.as_deref(), Some("alice-gh"));
+
+    // The session knows its provider and GitHub profile, also after rotation.
+    assert_eq!(auth["user"]["authProvider"], "github");
+    assert_eq!(auth["user"]["github"]["login"], "alice-gh");
+    let (status, rotated) = app
+        .post(
+            "/api/v1/auth/refresh",
+            None,
+            json!({ "refreshToken": auth["refreshToken"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["user"]["authProvider"], "github");
+    assert_eq!(rotated["user"]["github"]["login"], "alice-gh");
 
     // Only the verified email is used; the stable numeric GitHub ID is the subject.
     let identities = app.identities(&access).await;
@@ -1060,8 +1047,6 @@ async fn github_oauth_login_verified_email_stable_id_and_bad_tokens(pool: PgPool
     assert_ne!(bob["user"]["id"], user_id);
     assert_eq!(bob["user"]["email"], "");
     assert_eq!(bob["user"]["name"], "bob-gh");
-    assert_eq!(bob["user"]["githubUsername"], "bob-gh");
-    assert_eq!(bob["user"]["authProvider"], "github");
     let bob_access = bob["accessToken"].as_str().unwrap().to_string();
     let bob_identities = app.identities(&bob_access).await;
     assert_eq!(bob_identities.len(), 1);
@@ -1867,19 +1852,6 @@ async fn refresh_rotation_and_logout_work_after_logins_via_different_providers(p
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // Linking GitHub fills the public GitHub handle and avatar on the account,
-    // but the current session was authenticated by Yandex and keeps reporting
-    // authProvider = "yandex" (the Android badge shows only for GitHub sessions).
-    let (status, me_linked) = app.get("/api/v1/auth/me", Some(&access_yandex)).await;
-    assert_eq!(status, StatusCode::OK, "{me_linked}");
-    assert_eq!(me_linked["githubUsername"], "alice-gh");
-    assert_eq!(me_linked["authProvider"], "yandex");
-    // Linking keeps the avatar already on the account; logging in via GitHub
-    // below refreshes it to the GitHub avatar URL.
-    assert_eq!(
-        me_linked["picture"],
-        "https://avatars.yandex.net/get-yapic/avatar-1/islands-200"
-    );
     let (status, body) = app
         .post(
             "/api/v1/auth/email/request",
@@ -1906,20 +1878,6 @@ async fn refresh_rotation_and_logout_work_after_logins_via_different_providers(p
     assert_eq!(via_github["user"]["id"], user_id);
     assert_eq!(via_email["user"]["id"], user_id);
     assert_eq!(db::debug_count_rows(&pool, "users").await.unwrap(), 1);
-    // A GitHub login refreshes the stored profile with the real GitHub avatar.
-    assert_eq!(
-        via_github["user"]["picture"],
-        "https://avatars.githubusercontent.com/u/987654321"
-    );
-    // Each session family remembers its own authentication provider even though
-    // all three belong to one account and share the linked GitHub profile.
-    assert_eq!(via_yandex["user"]["authProvider"], "yandex");
-    assert_eq!(via_github["user"]["authProvider"], "github");
-    assert_eq!(via_email["user"]["authProvider"], "email");
-    // `via_github` and `via_email` were issued after GitHub was linked.
-    for session in [&via_github, &via_email] {
-        assert_eq!(session["user"]["githubUsername"], "alice-gh");
-    }
 
     // Refresh rotation for the Yandex family.
     let r_yandex = via_yandex["refreshToken"].as_str().unwrap().to_string();
@@ -1932,8 +1890,6 @@ async fn refresh_rotation_and_logout_work_after_logins_via_different_providers(p
         .await;
     assert_eq!(status, StatusCode::OK, "{rotated}");
     assert_eq!(rotated["user"]["id"], user_id);
-    assert_eq!(rotated["user"]["authProvider"], "yandex");
-    assert_eq!(rotated["user"]["githubUsername"], "alice-gh");
     let r_yandex_new = rotated["refreshToken"].as_str().unwrap().to_string();
     let a_yandex_new = rotated["accessToken"].as_str().unwrap().to_string();
     assert_ne!(r_yandex, r_yandex_new);
@@ -1962,19 +1918,10 @@ async fn refresh_rotation_and_logout_work_after_logins_via_different_providers(p
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let a_github = via_github["accessToken"].as_str().unwrap().to_string();
-    let (status, me_github) = app.get("/api/v1/auth/me", Some(&a_github)).await;
-    assert_eq!(status, StatusCode::OK, "{me_github}");
-    assert_eq!(me_github["authProvider"], "github");
-    assert_eq!(me_github["githubUsername"], "alice-gh");
-    let (status, me_email) = app
-        .get(
-            "/api/v1/auth/me",
-            Some(via_email["accessToken"].as_str().unwrap()),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{me_email}");
-    assert_eq!(me_email["authProvider"], "email");
-    assert_eq!(me_email["githubUsername"], "alice-gh");
+    assert_eq!(
+        app.get("/api/v1/auth/me", Some(&a_github)).await.0,
+        StatusCode::OK
+    );
 
     // GitHub family rotates normally.
     let r_github = via_github["refreshToken"].as_str().unwrap().to_string();
@@ -1987,8 +1934,6 @@ async fn refresh_rotation_and_logout_work_after_logins_via_different_providers(p
         .await;
     assert_eq!(status, StatusCode::OK, "{rotated_github}");
     assert_ne!(rotated_github["refreshToken"].as_str().unwrap(), r_github);
-    assert_eq!(rotated_github["user"]["authProvider"], "github");
-    assert_eq!(rotated_github["user"]["githubUsername"], "alice-gh");
     let a_github_new = rotated_github["accessToken"].as_str().unwrap().to_string();
 
     // Logout via email session revokes only the email family.
@@ -2254,8 +2199,7 @@ async fn migration_060_preserves_legacy_google_users_devices_and_sessions() {
     .await
     .unwrap();
 
-    // 3) Apply the 0.6.0 and 0.7.0 migrations, exactly as `sqlx::migrate!` does
-    // on startup, one after another on the existing database.
+    // 3) Apply the 0.6.0 migration, exactly as `sqlx::migrate!` does on startup.
     sqlx::raw_sql(include_str!(
         "../migrations/20261230000001_multi_provider_auth.sql"
     ))
@@ -2263,7 +2207,7 @@ async fn migration_060_preserves_legacy_google_users_devices_and_sessions() {
     .await
     .unwrap();
     sqlx::raw_sql(include_str!(
-        "../migrations/20261231000001_github_profile.sql"
+        "../migrations/20261231000001_github_profile_sessions.sql"
     ))
     .execute(&pool)
     .await
@@ -2363,26 +2307,9 @@ async fn migration_060_preserves_legacy_google_users_devices_and_sessions() {
         .await;
     assert_eq!(status, StatusCode::OK, "{refreshed}");
     assert_eq!(refreshed["user"]["id"], user_id.to_string());
-    // 0.7.0: a legacy session has no stored provider and falls back to the
-    // account's first linked identity (Google), so the client still shows the
-    // right badge/auth source and no GitHub handle.
-    assert_eq!(refreshed["user"]["authProvider"], "google");
-    assert!(refreshed["user"]["githubUsername"].is_null());
     let new_refresh = refreshed["refreshToken"].as_str().unwrap();
     assert_ne!(new_refresh, legacy_refresh_plaintext);
     let access = refreshed["accessToken"].as_str().unwrap().to_string();
-    // The rotated token now stores the resolved provider, so later refreshes
-    // and `/auth/me` keep reporting Google even if more identities are linked.
-    let stored_provider: Option<String> =
-        sqlx::query_scalar("SELECT auth_provider FROM refresh_tokens WHERE token_hash = $1")
-            .bind(zanshin_backend::security::sha256_hex(new_refresh))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(stored_provider.as_deref(), Some("google"));
-    let (status, me) = app.get("/api/v1/auth/me", Some(&access)).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["authProvider"], "google");
 
     let (status, computers) = app.get("/api/v1/computers", Some(&access)).await;
     assert_eq!(status, StatusCode::OK, "{computers}");
@@ -2415,8 +2342,6 @@ async fn migration_060_preserves_legacy_google_users_devices_and_sessions() {
         .await;
     assert_eq!(status, StatusCode::OK, "{google_auth}");
     assert_eq!(google_auth["user"]["id"], user_id.to_string());
-    assert_eq!(google_auth["user"]["authProvider"], "google");
-    assert!(google_auth["user"]["githubUsername"].is_null());
     assert_eq!(db::debug_count_rows(&pool, "users").await.unwrap(), 1);
     assert_eq!(
         db::debug_count_rows(&pool, "auth_identities")

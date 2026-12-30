@@ -113,7 +113,10 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     let host_routes = Router::new()
-        .route("/api/v1/host/me", get(hosts::host_me))
+        .route(
+            "/api/v1/host/me",
+            get(hosts::host_me).delete(hosts::host_unlink),
+        )
         .route("/api/v1/host/heartbeat", post(hosts::host_heartbeat))
         .route("/api/v1/host/disconnect", post(hosts::host_disconnect))
         .route("/api/v1/host/ws", get(hosts::host_ws))

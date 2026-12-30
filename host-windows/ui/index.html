@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZanshinDesk Host</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><span class="z">Z</span> ZanshinDesk <small>Host</small></header>
+
+<form id="pair" class="card" hidden>
+  <h1>Привязка компьютера</h1>
+  <p>В приложении на Android нажмите «Добавить» и введите полученный код.</p>
+  <label>Адрес сервера<input id="server" type="url" placeholder="https://…" required></label>
+  <label>Одноразовый код<input id="code" placeholder="XXXX-XXXX" maxlength="12" autocomplete="off" required></label>
+  <label>Название компьютера<input id="name" maxlength="64" placeholder="По умолчанию — имя ПК"></label>
+  <button id="submit">Привязать</button>
+</form>
+
+<section id="device" class="card" hidden>
+  <div id="orb"></div>
+  <h1 id="computer"></h1>
+  <p id="status"></p>
+  <button id="unlink" type="button">Отвязать компьютер</button>
+</section>
+
+<p id="message" role="alert"></p>
+<script src="app.js"></script>
+</body>
+</html>

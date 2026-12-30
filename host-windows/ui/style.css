@@ -1,0 +1,51 @@
+:root { color-scheme: dark; font-family: "Segoe UI", sans-serif; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; min-height: 100vh; padding: 24px; color: #fff;
+  background:
+    radial-gradient(circle at 15% 10%, rgba(91,140,255,.30), transparent 45%),
+    radial-gradient(circle at 90% 85%, rgba(120,76,255,.30), transparent 45%),
+    #080b24;
+}
+header { font-size: 22px; margin-bottom: 24px; }
+header small { color: #9198bd; }
+.z {
+  font-size: 40px; font-weight: 900; font-style: italic; margin-right: 8px;
+  background: linear-gradient(135deg, #6fb1ff, #7a4dff);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.card {
+  display: flex; flex-direction: column; gap: 14px; padding: 22px;
+  border-radius: 24px; border: 1px solid rgba(196,209,255,.25);
+  background: linear-gradient(135deg, rgba(169,184,255,.16), rgba(22,26,61,.55), rgba(120,76,255,.18));
+  backdrop-filter: blur(20px); box-shadow: 0 0 40px rgba(91,140,255,.18);
+  animation: appear .5s ease-out;
+}
+h1 { margin: 0; font-size: 19px; text-align: center; overflow-wrap: anywhere; }
+p { margin: 0; color: #9198bd; text-align: center; line-height: 1.4; }
+label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #9198bd; }
+input {
+  font: inherit; font-size: 15px; color: #fff; padding: 12px; border-radius: 14px;
+  border: 1px solid rgba(196,209,255,.2); background: rgba(8,11,36,.6);
+}
+input:focus-visible, button:focus-visible { outline: 2px solid #5b8cff; outline-offset: 2px; }
+button {
+  font: inherit; font-weight: 600; color: #fff; padding: 14px; border: 0; border-radius: 18px;
+  background: linear-gradient(135deg, #5b8cff, #6b3fd4); cursor: pointer; transition: transform .14s;
+}
+button:active { transform: scale(.96); }
+button:disabled { opacity: .55; }
+#orb {
+  width: 96px; height: 96px; margin: 8px auto; border-radius: 50%;
+  background: radial-gradient(circle, #8a52ff, #1c1250); box-shadow: 0 0 36px rgba(138,82,255,.5);
+}
+[data-status="online"] #orb {
+  background: radial-gradient(circle, #7df08a, #14503a);
+  animation: pulse 1.4s ease-in-out infinite alternate;
+}
+[data-status="online"] #status { color: #7df08a; }
+#message { margin-top: 16px; color: #ffa6b4; }
+@keyframes appear { from { opacity: 0; transform: translateY(20px); } }
+@keyframes pulse { from { box-shadow: 0 0 18px rgba(125,240,138,.3); } to { box-shadow: 0 0 48px rgba(125,240,138,.7); } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

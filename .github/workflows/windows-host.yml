@@ -1,0 +1,32 @@
+name: windows-host
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: host-windows/src-tauri
+    env:
+      # Optional public repository variable: pre-fills the server address.
+      ZANSHIN_BACKEND_URL: ${{ vars.ZANSHIN_BACKEND_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host-windows/src-tauri -> target
+      - run: cargo fmt --all -- --check
+      - run: cargo check --all-targets
+      - run: cargo test
+      - run: cargo install tauri-cli --version "^2" --locked
+      - name: Build installer
+        run: cargo tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZanshinDesk-Host-windows
+          path: |
+            host-windows/src-tauri/target/release/zanshin-desk-host.exe
+            host-windows/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

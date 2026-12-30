@@ -346,24 +346,18 @@ pub async fn exchange_oauth_login(
     let nonce_hash = nonce_hash_for_exchange(request.client_nonce.as_deref())?;
     let ticket_hash = sha256_hex(request.ticket.trim());
 
-    let Some(ticket) =
+    let Some((user_id, provider)) =
         db::consume_login_ticket(&state.pool, &ticket_hash, nonce_hash.as_deref(), Utc::now())
             .await?
     else {
         return Err(invalid_ticket());
     };
 
-    let user = db::get_user(&state.pool, ticket.user_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::unauthorized("session_expired", "Аккаунт не найден. Войдите снова.")
-        })?;
-    let response = issue_session(&state, user, &ticket.provider).await?;
-    tracing::info!(
-        user_id = %ticket.user_id,
-        provider = %ticket.provider,
-        "user signed in via OAuth exchange ticket"
-    );
+    let user = db::get_user(&state.pool, user_id).await?.ok_or_else(|| {
+        AppError::unauthorized("session_expired", "Аккаунт не найден. Войдите снова.")
+    })?;
+    let response = issue_session(&state, user, &provider).await?;
+    tracing::info!(user_id = %user_id, "user signed in via OAuth exchange ticket");
     Ok(Json(response))
 }
 
