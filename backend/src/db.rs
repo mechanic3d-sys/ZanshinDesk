@@ -107,6 +107,12 @@ pub struct ComputerRow {
     pub last_seen_at: Option<DateTime<Utc>>,
     pub last_connected_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// Safe Android client info captured when the pairing code was issued (0.7.1).
+    pub client_device_name: Option<String>,
+    pub client_device_model: Option<String>,
+    pub client_device_platform: Option<String>,
+    pub client_device_os_version: Option<String>,
+    pub client_last_active_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -151,7 +157,9 @@ pub enum RegisterHostOutcome {
 }
 
 const COMPUTER_COLUMNS: &str = "id, owner_id, name, hostname, platform, is_online, \
-     last_seen_at, last_connected_at, created_at";
+     last_seen_at, last_connected_at, created_at, \
+     client_device_name, client_device_model, client_device_platform, \
+     client_device_os_version, client_last_active_at";
 
 pub async fn connect_and_migrate(config: &Config) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
@@ -1180,13 +1188,17 @@ pub async fn delete_computer(
 // ---------------------------------------------------------------------------
 
 /// Creates a new code and invalidates any previous unused code of this user, so
-/// only the most recently issued pairing code can be used.
+/// only the most recently issued pairing code can be used. When the Android app
+/// supplied safe device info, it is stored on the code and also refreshes the
+/// owner's computers' `client_last_active_at` so the Host can display which
+/// phone is currently active.
 pub async fn create_pairing_code(
     pool: &PgPool,
     user_id: Uuid,
     code_id: Uuid,
     code_hash: &str,
     expires_at: DateTime<Utc>,
+    client_device: Option<&crate::models::ClientDeviceDto>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -1197,15 +1209,52 @@ pub async fn create_pairing_code(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO pairing_codes (id, user_id, code_hash, expires_at)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO pairing_codes
+            (id, user_id, code_hash, expires_at,
+             client_device_name, client_device_model, client_device_platform, client_device_os_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(code_id)
     .bind(user_id)
     .bind(code_hash)
     .bind(expires_at)
+    .bind(client_device.and_then(|device| device.name.as_deref()))
+    .bind(client_device.and_then(|device| device.model.as_deref()))
+    .bind(client_device.and_then(|device| device.platform.as_deref()))
+    .bind(client_device.and_then(|device| device.os_version.as_deref()))
     .execute(&mut *tx)
     .await?;
+    if let Some(device) = client_device {
+        // Refresh the "client active" timestamp for every computer this account
+        // owns. Device identity fields stay as captured at pairing time; only the
+        // activity time is bumped on repeat pairing/reconnect.
+        sqlx::query(
+            "UPDATE computers
+             SET client_last_active_at = now(),
+                 client_device_name = COALESCE($2, client_device_name),
+                 client_device_model = COALESCE($3, client_device_model),
+                 client_device_platform = COALESCE($4, client_device_platform),
+                 client_device_os_version = COALESCE($5, client_device_os_version),
+                 updated_at = now()
+             WHERE owner_id = $1",
+        )
+        .bind(user_id)
+        .bind(device.name.as_deref())
+        .bind(device.model.as_deref())
+        .bind(device.platform.as_deref())
+        .bind(device.os_version.as_deref())
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE computers
+             SET client_last_active_at = now(), updated_at = now()
+             WHERE owner_id = $1",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -1241,7 +1290,9 @@ pub async fn register_host_with_pairing_code(
     let mut tx = pool.begin().await?;
 
     let code_row = sqlx::query(
-        "SELECT id, user_id, expires_at, used_at
+        "SELECT id, user_id, expires_at, used_at,
+                client_device_name, client_device_model,
+                client_device_platform, client_device_os_version
          FROM pairing_codes WHERE code_hash = $1 FOR UPDATE",
     )
     .bind(pairing_code_hash)
@@ -1257,6 +1308,10 @@ pub async fn register_host_with_pairing_code(
     let user_id: Uuid = code_row.get("user_id");
     let expires_at: DateTime<Utc> = code_row.get("expires_at");
     let used_at: Option<DateTime<Utc>> = code_row.get("used_at");
+    let client_device_name: Option<String> = code_row.get("client_device_name");
+    let client_device_model: Option<String> = code_row.get("client_device_model");
+    let client_device_platform: Option<String> = code_row.get("client_device_platform");
+    let client_device_os_version: Option<String> = code_row.get("client_device_os_version");
 
     if used_at.is_some() {
         tx.rollback().await?;
@@ -1278,8 +1333,11 @@ pub async fn register_host_with_pairing_code(
     }
 
     let returning = format!(
-        "INSERT INTO computers (id, owner_id, name, hostname, platform, public_key)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO computers
+            (id, owner_id, name, hostname, platform, public_key,
+             client_device_name, client_device_model, client_device_platform,
+             client_device_os_version, client_last_active_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
          RETURNING {COMPUTER_COLUMNS}"
     );
     let computer = sqlx::query_as::<_, ComputerRow>(&returning)
@@ -1289,6 +1347,10 @@ pub async fn register_host_with_pairing_code(
         .bind(hostname)
         .bind(platform)
         .bind(public_key)
+        .bind(&client_device_name)
+        .bind(&client_device_model)
+        .bind(&client_device_platform)
+        .bind(&client_device_os_version)
         .fetch_one(&mut *tx)
         .await?;
 

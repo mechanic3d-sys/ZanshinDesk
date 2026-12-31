@@ -25,16 +25,14 @@ fn get_status(state: State<'_, AppState>) -> HostStatus {
 
 /// Redeems a one-time pairing code, stores the session in Windows Credential
 /// Manager and starts presence. Errors are shown verbatim in the UI.
+///
+/// The server origin is compiled in (or, in debug builds only, taken from the
+/// developer-only environment variable) — the UI never asks for it.
 #[tauri::command]
-async fn pair(
-    state: State<'_, AppState>,
-    server: String,
-    code: String,
-    name: String,
-) -> Result<(), String> {
+async fn pair(state: State<'_, AppState>, code: String, name: String) -> Result<(), String> {
     state
         .engine
-        .pair(server, code, name)
+        .pair(code, name)
         .await
         .map_err(|error| error.user_message())
 }
@@ -62,9 +60,17 @@ pub fn run() {
         }))
         .setup(|app| {
             let store: Arc<dyn SessionStore> = Arc::new(WindowsCredentialStore::new());
-            // `HostEngine::spawn` uses `tokio::spawn`; enter the Tauri async
-            // runtime explicitly because `setup` runs on the main thread.
-            let engine = tauri::async_runtime::block_on(async move { HostEngine::spawn(store) });
+            // The production server URL is compiled into the binary by build.rs
+            // (from `ZANSHIN_SERVER_URL`, defaulting to the production HTTPS
+            // origin). Debug builds may additionally point at a local backend
+            // through the developer-only `ZANSHIN_DEV_SERVER_URL` variable.
+            let server =
+                zanshin_host_core::protocol::runtime_server_url(env!("ZANSHIN_SERVER_URL"));
+            // `HostEngine::spawn_with_server` uses `tokio::spawn`; enter the Tauri
+            // async runtime explicitly because `setup` runs on the main thread.
+            let engine = tauri::async_runtime::block_on(async move {
+                HostEngine::spawn_with_server(store, server)
+            });
 
             let mut status_rx = engine.subscribe();
             let app_handle = app.handle().clone();
@@ -104,4 +110,24 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![get_status, pair, unpair])
         .run(tauri::generate_context!())
         .expect("error while running ZanshinDesk Host");
+}
+
+#[cfg(test)]
+mod tests {
+    /// 0.7.1: the URL compiled by `build.rs` is the production HTTPS origin by
+    /// default and can never be a loopback/dev address.
+    #[test]
+    fn compiled_server_url_is_https_and_not_loopback() {
+        let url = env!("ZANSHIN_SERVER_URL");
+        assert!(url.starts_with("https://"), "unexpected build URL: {url}");
+        let host = url.trim_start_matches("https://");
+        let host = host.split(':').next().unwrap_or(host);
+        assert!(
+            !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" && host != "[::1]",
+            "loopback URL must never be compiled in: {url}"
+        );
+        if std::env::var_os("ZANSHIN_SERVER_URL").is_none() {
+            assert_eq!(url, "https://zanshindesk.onrender.com");
+        }
+    }
 }

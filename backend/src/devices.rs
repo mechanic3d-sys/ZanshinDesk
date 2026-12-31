@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -14,11 +15,13 @@ use crate::auth::AuthUser;
 use crate::db;
 use crate::error::{ApiJson, AppError};
 use crate::models::{
-    to_millis, ComputerDto, PairingCodeDto, ValidatePairingRequest, ValidatePairingResponse,
+    to_millis, ComputerDto, CreatePairingCodeRequest, PairingCodeDto, ValidatePairingRequest,
+    ValidatePairingResponse,
 };
 use crate::security::{
     format_pairing_code, generate_pairing_code, normalize_pairing_code, pairing_code_hash,
 };
+use crate::validation::validate_client_device;
 use crate::AppState;
 
 pub async fn list_computers(
@@ -54,10 +57,28 @@ pub async fn delete_computer(
     }
 }
 
+/// Creates a one-time pairing code. The request body is optional so 0.7.0
+/// clients (no body or `{}`) keep working; 0.7.1 Android clients add
+/// `{"clientDevice":{...}}` with safe, user-facing device info. Unknown device
+/// fields are ignored, while malformed JSON or invalid device values are
+/// rejected with a stable error code.
 pub async fn create_pairing_code(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
+    raw_body: Bytes,
 ) -> Result<(StatusCode, Json<PairingCodeDto>), AppError> {
+    let request = if CreatePairingCodeRequest::is_absent(&raw_body) {
+        CreatePairingCodeRequest::default()
+    } else {
+        serde_json::from_slice::<CreatePairingCodeRequest>(&raw_body).map_err(|_| {
+            AppError::bad_request(
+                "invalid_json",
+                "Некорректный JSON или неверный формат полей запроса",
+            )
+        })?
+    };
+    let client_device = validate_client_device(request.client_device)?;
+
     let expires_at = Utc::now()
         + ChronoDuration::from_std(state.config.pairing_code_ttl).map_err(|error| {
             AppError::Internal(anyhow::Error::new(error).context("invalid pairing code TTL"))
@@ -66,10 +87,20 @@ pub async fn create_pairing_code(
     for _ in 0..5 {
         let code = generate_pairing_code();
         let hash = pairing_code_hash(&state.config.pairing_code_pepper, &code);
-        match db::create_pairing_code(&state.pool, user.user_id, Uuid::new_v4(), &hash, expires_at)
-            .await
+        match db::create_pairing_code(
+            &state.pool,
+            user.user_id,
+            Uuid::new_v4(),
+            &hash,
+            expires_at,
+            client_device.as_ref(),
+        )
+        .await
         {
             Ok(()) => {
+                // Ask the account's live Android sockets to refresh their device
+                // list: the code is now waiting for a Host to redeem it.
+                state.hub.notify_owner(user.user_id);
                 return Ok((
                     StatusCode::CREATED,
                     Json(PairingCodeDto {

@@ -25,6 +25,66 @@ use crate::protocol::{api_url, client_ping_message, register_body, ws_url};
 pub const USER_AGENT: &str = concat!("ZanshinDesk-Host/", env!("CARGO_PKG_VERSION"));
 const MAX_ERROR_BODY: usize = 8 * 1024;
 
+/// Safe, user-facing description of the Android device that paired this
+/// computer. Mirrors the backend `ComputerDto.clientDevice*` fields (0.7.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientDevice {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+}
+
+impl ClientDevice {
+    /// Display name: device name, then model, then `None` when nothing is known.
+    pub fn display_name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+    }
+
+    pub fn model_label(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Human-readable platform label (`android` -> `Android`).
+    pub fn platform_label(&self) -> Option<String> {
+        let raw = self
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        let lower = raw.to_ascii_lowercase();
+        Some(match lower.as_str() {
+            "android" => "Android".to_string(),
+            "ios" => "iOS".to_string(),
+            "windows" => "Windows".to_string(),
+            _ => raw.to_string(),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.display_name().is_none()
+            && self.os_version.is_none()
+            && self.platform_label().is_none()
+    }
+}
+
 /// Subset of the backend `ComputerDto` the Host needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +104,36 @@ pub struct Computer {
     pub last_connected_at: Option<i64>,
     #[serde(default)]
     pub created_at: i64,
+    /// Android device that issued the pairing code for this computer (0.7.1).
+    #[serde(default)]
+    pub client_device_name: Option<String>,
+    #[serde(default)]
+    pub client_device_model: Option<String>,
+    #[serde(default)]
+    pub client_device_platform: Option<String>,
+    #[serde(default)]
+    pub client_device_os_version: Option<String>,
+    /// Last time the Android app issued a pairing code or re-paired (0.7.1).
+    #[serde(default)]
+    pub client_last_active_at: Option<i64>,
+}
+
+impl Computer {
+    /// Builds the device description only when at least one safe field is
+    /// present. Old (0.7.0) responses without these fields yield `None`.
+    pub fn client_device(&self) -> Option<ClientDevice> {
+        let device = ClientDevice {
+            name: self.client_device_name.clone(),
+            model: self.client_device_model.clone(),
+            platform: self.client_device_platform.clone(),
+            os_version: self.client_device_os_version.clone(),
+        };
+        if device.is_empty() {
+            None
+        } else {
+            Some(device)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -668,5 +758,51 @@ mod tests {
         assert_eq!(error.code(), "service_unavailable");
         assert_eq!(error.user_message(), "Сервис временно недоступен.");
         assert_ne!(error, HostError::TokenRejected);
+    }
+
+    #[test]
+    fn computer_parses_client_device_fields_and_old_responses_stay_valid() {
+        let modern: Computer = serde_json::from_value(json!({
+            "id": "c1", "accountId": "a1", "name": "Домашний ПК",
+            "hostname": "HOME-PC", "platform": "windows",
+            "isOnline": true, "lastSeen": 1700000000000_i64,
+            "lastConnectedAt": 1700000000000_i64, "createdAt": 1700000000000_i64,
+            "clientDeviceName": "Vivo X300",
+            "clientDeviceModel": "vivo X300",
+            "clientDevicePlatform": "android",
+            "clientDeviceOsVersion": "Android 16",
+            "clientLastActiveAt": 1700000005000_i64
+        }))
+        .unwrap();
+        let device = modern.client_device().expect("device must be present");
+        assert_eq!(device.display_name(), Some("Vivo X300"));
+        assert_eq!(device.model_label(), Some("vivo X300"));
+        assert_eq!(device.platform_label().as_deref(), Some("Android"));
+        assert_eq!(device.os_version.as_deref(), Some("Android 16"));
+        assert_eq!(modern.client_last_active_at, Some(1_700_000_005_000));
+        assert!(!device.is_empty());
+
+        // 0.7.0 backend responses (no device fields) decode and yield None.
+        let legacy: Computer = serde_json::from_value(json!({
+            "id": "c1", "accountId": "a1", "name": "Домашний ПК",
+            "hostname": "HOME-PC", "platform": "windows",
+            "isOnline": false, "lastSeen": null,
+            "lastConnectedAt": null, "createdAt": 1700000000000_i64
+        }))
+        .unwrap();
+        assert!(legacy.client_device().is_none());
+        assert!(legacy.client_last_active_at.is_none());
+
+        // Model-only responses still display something useful.
+        let model_only = ClientDevice {
+            name: Some("  ".into()),
+            model: Some("Pixel 9".into()),
+            platform: Some("android".into()),
+            os_version: None,
+        };
+        assert_eq!(model_only.display_name(), Some("Pixel 9"));
+        assert_eq!(model_only.platform_label().as_deref(), Some("Android"));
+        assert!(!model_only.is_empty());
+        assert!(ClientDevice::default().is_empty());
     }
 }

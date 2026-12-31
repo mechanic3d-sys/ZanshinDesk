@@ -27,13 +27,13 @@ object AvatarLoader {
     }
 
     @Volatile
-    private var httpCache: AvatarHttpCache? = null
+    private var cacheInstance: AvatarHttpCache? = null
 
-    private fun httpCache(context: Context): AvatarHttpCache =
-        httpCache ?: synchronized(this) {
-            httpCache ?: AvatarHttpCache(
+    private fun cache(context: Context): AvatarHttpCache =
+        cacheInstance ?: synchronized(this) {
+            cacheInstance ?: AvatarHttpCache(
                 File(context.applicationContext.cacheDir, "avatars")
-            ).also { httpCache = it }
+            ).also { cacheInstance = it }
         }
 
     /** Мгновенный доступ к уже загруженному аватару (без сети и диска). */
@@ -45,7 +45,7 @@ object AvatarLoader {
     suspend fun load(context: Context, url: String?): Bitmap? = withContext(Dispatchers.IO) {
         val clean = url?.trim()?.takeIf { AvatarPolicy.isSupportedUrl(it) } ?: return@withContext null
         memory.get(clean)?.let { return@withContext it }
-        val cache = httpCache(context)
+        val cache = cache(context)
 
         val cached = cache.cached(clean)
         if (cached != null) {

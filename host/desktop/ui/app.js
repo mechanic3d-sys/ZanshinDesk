@@ -1,6 +1,6 @@
 /* ZanshinDesk Host — минимальный интерфейс привязки и статуса.
-   Никаких секретов не хранится в JS/localStorage: в localStorage лежит только
-   последний адрес сервера (удобство повторной привязки). */
+   Никаких секретов не хранится в JS/localStorage: адрес сервера задаётся
+   только конфигурацией сборки и в интерфейсе не показывается. */
 (function () {
   "use strict";
 
@@ -8,8 +8,10 @@
   const invoke = tauri && tauri.core && tauri.core.invoke;
   const listen = tauri && tauri.event && tauri.event.listen;
 
-  const SERVER_KEY = "zanshin.host.server";
-  const DEFAULT_SERVER = "http://127.0.0.1:8080";
+  /* Телефон считается активным, если приложение выходило на связь недавно:
+     бэкенд обновляет clientLastActiveAt при создании кода привязки и при
+     привязке компьютера с этого телефона. */
+  const DEVICE_ACTIVE_WINDOW_MS = 120 * 1000;
 
   const $ = (id) => document.getElementById(id);
 
@@ -21,7 +23,6 @@
 
   const codeInput = $("code-input");
   const nameInput = $("name-input");
-  const serverInput = $("server-input");
   const pairForm = $("pair-form");
   const pairSubmit = $("pair-submit");
   const pairNotice = $("pair-notice");
@@ -33,12 +34,27 @@
   const statusLabel = $("status-label");
   const statusDetail = $("status-detail");
   const computerName = $("computer-name");
-  const computerServer = $("computer-server");
+
+  const deviceCard = $("device-card");
+  const deviceName = $("device-name");
+  const deviceBadge = $("device-badge");
+  const deviceBadgeLabel = $("device-badge-label");
+  const deviceMeta = $("device-meta");
+  const deviceActivity = $("device-activity");
+  const deviceLast = $("device-last");
+  const deviceEmpty = $("device-empty");
+
   const infoState = $("info-state");
   const infoName = $("info-name");
   const infoServer = $("info-server");
   const infoSinceRow = $("info-since-row");
   const infoSince = $("info-since");
+  const infoLastConnected = $("info-last-connected");
+  const infoDeviceName = $("info-device-name");
+  const infoDeviceModel = $("info-device-model");
+  const infoDevicePlatform = $("info-device-platform");
+  const infoDeviceOs = $("info-device-os");
+  const infoDeviceActivity = $("info-device-activity");
 
   const unpairButton = $("unpair-button");
   const confirmBackdrop = $("confirm-backdrop");
@@ -72,6 +88,28 @@
       .replace(/[^A-Z0-9]/g, "");
   }
 
+  function pad2(value) {
+    return String(value).padStart(2, "0");
+  }
+
+  function formatDateTime(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) return "—";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "—";
+    return (
+      pad2(date.getDate()) +
+      "." +
+      pad2(date.getMonth() + 1) +
+      "." +
+      date.getFullYear() +
+      ", " +
+      pad2(date.getHours()) +
+      ":" +
+      pad2(date.getMinutes())
+    );
+  }
+
   function formatDuration(ms) {
     const total = Math.max(0, Math.floor(ms / 1000));
     if (total < 5) return "только что";
@@ -81,6 +119,20 @@
     const hours = Math.floor(minutes / 60);
     const rest = minutes % 60;
     return rest > 0 ? hours + " ч " + rest + " мин" : hours + " ч";
+  }
+
+  /* Относительное время последней активности телефона: свежие значения
+     показываем «только что / N с назад / N мин назад», старые — точной датой. */
+  function formatActivity(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) return "—";
+    const elapsed = Date.now() - value;
+    if (elapsed < 0) return "только что";
+    if (elapsed < 5 * 1000) return "только что";
+    if (elapsed < 60 * 1000) return Math.floor(elapsed / 1000) + " с назад";
+    if (elapsed < 60 * 60 * 1000) return Math.floor(elapsed / 60000) + " мин назад";
+    if (elapsed < 24 * 60 * 60 * 1000) return Math.floor(elapsed / 3600000) + " ч назад";
+    return formatDateTime(value);
   }
 
   function stateText(state) {
@@ -94,6 +146,54 @@
       default:
         return "—";
     }
+  }
+
+  /* Безопасная нормализация того, что пришло из статуса Host. */
+  function readDevice(payload) {
+    const raw = payload && payload.clientDevice;
+    if (!raw || typeof raw !== "object") return null;
+    const pick = (value) => {
+      const text = typeof value === "string" ? value.trim() : "";
+      return text || null;
+    };
+    const device = {
+      name: pick(raw.name),
+      model: pick(raw.model),
+      platform: pick(raw.platform),
+      osVersion: pick(raw.osVersion),
+    };
+    if (!device.name && !device.model && !device.platform && !device.osVersion) return null;
+    return device;
+  }
+
+  function platformLabel(platform) {
+    if (!platform) return null;
+    const lower = platform.toLowerCase();
+    if (lower === "android") return "Android";
+    return platform.charAt(0).toUpperCase() + platform.slice(1);
+  }
+
+  function deviceDisplayName(device) {
+    if (!device) return "Телефон Android";
+    return device.name || device.model || "Телефон Android";
+  }
+
+  function deviceMetaText(device) {
+    const parts = [];
+    const platform = platformLabel(device && device.platform);
+    if (platform) parts.push(platform);
+    else parts.push("Android");
+    if (device && device.osVersion) parts.push(device.osVersion);
+    else if (device && device.model && device.model !== device.name) parts.push(device.model);
+    return parts.join(" · ");
+  }
+
+  function isDeviceOnline(payload, device) {
+    if (!device) return false;
+    const activeAt = Number(payload.clientLastActiveAt || 0);
+    if (!activeAt) return false;
+    const elapsed = Date.now() - activeAt;
+    return payload.computerConnected === true && elapsed >= 0 && elapsed <= DEVICE_ACTIVE_WINDOW_MS;
   }
 
   /* ---------- Уведомления ---------- */
@@ -155,7 +255,6 @@
     const disabled = busy;
     codeInput.disabled = disabled;
     nameInput.disabled = disabled;
-    serverInput.disabled = disabled;
     pairSubmit.disabled = disabled;
     pairSubmit.classList.toggle("loading", disabled);
     pairSubmit.querySelector(".btn-label").textContent = disabled ? "Привязываем…" : "Привязать компьютер";
@@ -168,13 +267,36 @@
     }
   }
 
-  function updateSince() {
-    if (!currentStatus || currentStatus.state !== "online") {
+  function startSinceTimer() {
+    stopSinceTimer();
+    sinceTimer = window.setInterval(renderLiveTimes, 1000);
+  }
+
+  function renderLiveTimes() {
+    const payload = currentStatus;
+    if (!payload || !["connecting", "online", "reconnecting"].includes(payload.state)) {
       stopSinceTimer();
       return;
     }
-    const elapsed = Date.now() - Number(currentStatus.connectedSinceMs || Date.now());
-    infoSince.textContent = formatDuration(elapsed);
+
+    if (payload.state === "online") {
+      const elapsed = Date.now() - Number(payload.connectedSinceMs || Date.now());
+      infoSince.textContent = formatDuration(elapsed);
+    }
+
+    const device = readDevice(payload);
+    if (device) {
+      const activeAt = Number(payload.clientLastActiveAt || 0);
+      const online = isDeviceOnline(payload, device);
+      deviceActivity.textContent = "Последняя активность: " + formatActivity(activeAt);
+      infoDeviceActivity.textContent = activeAt ? formatDateTime(activeAt) : "—";
+      if (!online && activeAt) {
+        deviceLast.textContent = "Последнее подключение: " + formatDateTime(activeAt);
+        deviceLast.hidden = false;
+      } else {
+        deviceLast.hidden = true;
+      }
+    }
   }
 
   function renderPairing(payload) {
@@ -191,6 +313,49 @@
     setPairingBusy(busy);
   }
 
+  function renderDevice(payload) {
+    const device = readDevice(payload);
+    const activeAt = Number(payload.clientLastActiveAt || 0);
+
+    if (!device) {
+      deviceCard.dataset.state = "unknown";
+      deviceBadge.dataset.state = "unknown";
+      deviceBadgeLabel.textContent = "Нет данных";
+      deviceName.textContent = "Телефон Android";
+      deviceMeta.textContent = "Android";
+      deviceActivity.textContent = "Последняя активность: —";
+      deviceLast.hidden = true;
+      deviceEmpty.hidden = false;
+      infoDeviceName.textContent = "—";
+      infoDeviceModel.textContent = "—";
+      infoDevicePlatform.textContent = "—";
+      infoDeviceOs.textContent = "—";
+      infoDeviceActivity.textContent = "—";
+      return;
+    }
+
+    const online = isDeviceOnline(payload, device);
+    deviceEmpty.hidden = true;
+    deviceName.textContent = deviceDisplayName(device);
+    deviceMeta.textContent = deviceMetaText(device);
+    deviceActivity.textContent = "Последняя активность: " + formatActivity(activeAt);
+    deviceCard.dataset.state = online ? "online" : "offline";
+    deviceBadge.dataset.state = online ? "online" : "offline";
+    deviceBadgeLabel.textContent = online ? "В сети" : "Не в сети";
+    if (!online && activeAt) {
+      deviceLast.textContent = "Последнее подключение: " + formatDateTime(activeAt);
+      deviceLast.hidden = false;
+    } else {
+      deviceLast.hidden = true;
+    }
+
+    infoDeviceName.textContent = device.name || device.model || "—";
+    infoDeviceModel.textContent = device.model || "—";
+    infoDevicePlatform.textContent = platformLabel(device.platform) || "—";
+    infoDeviceOs.textContent = device.osVersion || "—";
+    infoDeviceActivity.textContent = activeAt ? formatDateTime(activeAt) : "—";
+  }
+
   function renderConnected(payload) {
     const state = payload.state; // connecting | online | reconnecting
     showView("connected");
@@ -199,9 +364,9 @@
     const name = payload.computerName || "Компьютер";
     const server = payload.server || "";
     computerName.textContent = name;
-    computerServer.textContent = server;
     infoName.textContent = name;
-    infoServer.textContent = server;
+    infoServer.textContent = server || "—";
+    infoLastConnected.textContent = formatDateTime(payload.lastConnectedAt);
 
     statusPill.dataset.state = state;
     presenceOrb.dataset.state = state;
@@ -223,14 +388,15 @@
 
     if (state === "online") {
       infoSinceRow.hidden = false;
-      updateSince();
-      stopSinceTimer();
-      sinceTimer = window.setInterval(updateSince, 1000);
+      const elapsed = Date.now() - Number(payload.connectedSinceMs || Date.now());
+      infoSince.textContent = formatDuration(elapsed);
     } else {
-      stopSinceTimer();
       infoSinceRow.hidden = true;
       infoSince.textContent = "—";
     }
+
+    renderDevice(payload);
+    startSinceTimer();
   }
 
   function renderStorageError(payload) {
@@ -282,23 +448,6 @@
 
   /* ---------- Привязка ---------- */
 
-  function serverFromStorage() {
-    try {
-      const saved = window.localStorage.getItem(SERVER_KEY);
-      return saved && saved.trim() ? saved.trim() : DEFAULT_SERVER;
-    } catch (_) {
-      return DEFAULT_SERVER;
-    }
-  }
-
-  function rememberServer(value) {
-    try {
-      window.localStorage.setItem(SERVER_KEY, value);
-    } catch (_) {
-      // localStorage может быть недоступен — не критично.
-    }
-  }
-
   codeInput.addEventListener("input", () => {
     const formatted = formatCode(codeInput.value);
     if (codeInput.value !== formatted) codeInput.value = formatted;
@@ -315,31 +464,17 @@
     }
   });
 
-  serverInput.addEventListener("input", () => {
-    if (localNotice) {
-      clearLocalNotice();
-      renderNotice(currentStatus ? currentStatus.state : "unpaired", currentStatus);
-    }
-  });
-
   pairForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (pairingRequest || (currentStatus && currentStatus.state === "pairing")) return;
 
     const code = compactCode(codeInput.value);
-    const server = serverInput.value.trim();
     const name = nameInput.value.trim();
 
     if (code.length !== 8) {
       showNotice("Введите код из 8 символов, например K7M2-PQ9X.", true);
       renderNotice("unpaired", null);
       codeInput.focus();
-      return;
-    }
-    if (!server) {
-      showNotice("Укажите адрес сервера ZanshinDesk, например https://api.example.com.", true);
-      renderNotice("unpaired", null);
-      serverInput.focus();
       return;
     }
 
@@ -350,12 +485,12 @@
     setPairingBusy(true);
 
     try {
-      await invoke("pair", { server, code: formatCode(code), name });
+      await invoke("pair", { code: formatCode(code), name });
       pairingRequest = false;
-      rememberServer(server);
     } catch (error) {
       pairingRequest = false;
-      const message = typeof error === "string" ? error : (error && error.message) || "Не удалось привязать компьютер.";
+      const message =
+        typeof error === "string" ? error : (error && error.message) || "Не удалось привязать компьютер.";
       showNotice(message, true);
       pairTitle.textContent = "Подключите компьютер";
       setPairingBusy(false);
@@ -404,7 +539,9 @@
     } catch (error) {
       unpairing = false;
       setUnpairing(false);
-      showToast(typeof error === "string" ? error : (error && error.message) || "Не удалось отвязать компьютер.");
+      showToast(
+        typeof error === "string" ? error : (error && error.message) || "Не удалось отвязать компьютер."
+      );
     }
   });
 
@@ -415,14 +552,15 @@
       render({ state: "unpaired" });
     } catch (error) {
       storageRetry.disabled = false;
-      showToast(typeof error === "string" ? error : (error && error.message) || "Не удалось вернуться к привязке.");
+      showToast(
+        typeof error === "string" ? error : (error && error.message) || "Не удалось вернуться к привязке."
+      );
     }
   });
 
   /* ---------- Запуск ---------- */
 
   async function init() {
-    serverInput.value = serverFromStorage();
     setUnpairing(false);
 
     if (!invoke) {

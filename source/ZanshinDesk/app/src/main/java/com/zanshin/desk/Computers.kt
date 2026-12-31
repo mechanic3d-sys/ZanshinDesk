@@ -18,11 +18,31 @@ data class Computer(
     val createdAt: Long,
     val platform: String,
     val accountId: String,
-    val lastConnectedAt: Long? = null
+    val lastConnectedAt: Long? = null,
+    // 0.7.1: безопасные данные телефона, с которого привязан компьютер
+    // (отдаёт только backend; старые серверы этих полей не присылают).
+    val clientDeviceName: String? = null,
+    val clientDeviceModel: String? = null,
+    val clientDevicePlatform: String? = null,
+    val clientDeviceOsVersion: String? = null,
+    val clientLastActiveAt: Long? = null
 )
 
 @Serializable
 data class PairingCode(val code: String, val expiresAt: Long)
+
+/**
+ * Безопасные данные телефона, которые Android передаёт при создании кода
+ * привязки: только имя, модель, платформа и версия ОС. Ни IP, ни серийный
+ * номер, ни рекламный идентификатор, ни токены сюда не попадают.
+ */
+@Serializable
+data class ClientDeviceInfo(
+    val name: String? = null,
+    val model: String? = null,
+    val platform: String? = null,
+    val osVersion: String? = null
+)
 
 /**
  * Контракт API устройств Android-клиента. Владельца определяет сервер по
@@ -34,8 +54,12 @@ interface DeviceApi {
     /** Полные списки устройств после каждого изменения, включая Online/Offline (WebSocket). */
     fun updates(): Flow<List<Computer>>
 
-    /** Одноразовый код, которым Windows Host привязывается к аккаунту. */
-    suspend fun createPairingCode(): PairingCode
+    /**
+     * Одноразовый код, которым Windows Host привязывается к аккаунту.
+     * [device] — безопасные данные этого телефона (необязательны для
+     * совместимости со старыми серверами).
+     */
+    suspend fun createPairingCode(device: ClientDeviceInfo? = null): PairingCode
 
     /** Удаляет компьютер из аккаунта. Backend проверяет владельца по сессии. */
     suspend fun delete(computerId: String)
@@ -44,7 +68,8 @@ interface DeviceApi {
 class HttpDeviceApi(private val api: BackendApi) : DeviceApi {
     override suspend fun fetch(): List<Computer> = api.fetchComputers()
     override fun updates(): Flow<List<Computer>> = api.updates()
-    override suspend fun createPairingCode(): PairingCode = api.createPairingCode()
+    override suspend fun createPairingCode(device: ClientDeviceInfo?): PairingCode =
+        api.createPairingCode(device)
     override suspend fun delete(computerId: String) = api.deleteComputer(computerId)
 }
 

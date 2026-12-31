@@ -19,8 +19,8 @@ android {
         applicationId = "com.zanshin.desk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.7.0"
+        versionCode = 9
+        versionName = "0.7.1"
 
         // ZANSHIN_BACKEND_URL and ZANSHIN_GOOGLE_WEB_CLIENT_ID can be supplied through
         // Gradle properties (-P...) or environment variables. They are not secrets.

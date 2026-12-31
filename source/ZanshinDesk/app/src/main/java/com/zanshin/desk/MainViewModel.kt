@@ -703,6 +703,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startPairing() {
+        // 0.7.1: двойное нажатие или повторный вызов, пока код уже создаётся
+        // либо диалог с кодом открыт, не запускает второй запрос.
+        if (!canStartPairing(_pairing.value)) return
         pairingJob?.cancel()
         _pairing.value = PairingUiState.Loading
         pairingJob = viewModelScope.launch {
@@ -711,7 +714,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             try {
-                _pairing.value = PairingUiState.Ready(backend.createPairingCode())
+                val previous = computers.value
+                val baselineIds = (previous as? ComputersState.Content)
+                    ?.computers?.map { it.id }?.toSet().orEmpty()
+
+                // Создаём код с безопасными данными этого телефона: Host покажет
+                // имя и модель устройства рядом с компьютером.
+                val code = backend.createPairingCode(androidClientDevice())
+                _pairing.value = PairingUiState.Ready(code)
+
+                // Ждём подтверждения привязки от backend, опрашивая список
+                // компьютеров. Диалог закрывается только после того, как сервер
+                // действительно вернул новый компьютер; при ошибке остаётся открыт.
+                awaitPairingConfirmation(code, baselineIds)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
@@ -720,10 +735,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * 0.7.1: опрос списка компьютеров, пока открыт диалог с кодом. При первом же
+     * подтверждённом компьютер:
+     *  - закрываем диалог и обновляем список (через repository.refresh()),
+     *  - показываем уведомление «Компьютер успешно подключён».
+     * Пока пользователь не закрыл диалог и идёт ожидание, ошибки сети не
+     * считаются ошибкой привязки: Host мог ещё не успеть ввести код.
+     */
+    private suspend fun awaitPairingConfirmation(
+        code: PairingCode,
+        baselineIds: Set<String>
+    ) {
+        while (true) {
+            delay(PAIRING_POLL_INTERVAL_MS)
+            if (_pairing.value !is PairingUiState.Ready) return
+            if (_pairing.value.let { (it as? PairingUiState.Ready)?.pairingCode?.code } != code.code) return
+            if (auth.state.value.user == null) return
+
+            try {
+                repository.refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
+            val current = computers.value
+            if (current is ComputersState.Content) {
+                val paired = findNewlyPairedComputer(current.computers, baselineIds)
+                if (paired != null) {
+                    if (_pairing.value is PairingUiState.Ready) {
+                        _pairing.value = PairingUiState.Hidden
+                    }
+                    // Список уже обновлён выше; дополнительный refresh() не нужен,
+                    // но он гарантирует свежий статус Online после входа Host.
+                    refresh()
+                    _authNotice.value = AuthNotice(
+                        PAIRING_SUCCESS_MESSAGE,
+                        isError = false
+                    )
+                    return
+                }
+            }
+        }
+    }
+
     fun cancelPairing() {
         pairingJob?.cancel()
         pairingJob = null
         _pairing.value = PairingUiState.Hidden
+    }
+
+    /** Скрывает разовое уведомление (например, после автозакрытия баннера). */
+    fun clearAuthNotice() {
+        _authNotice.value = null
     }
 
     fun requestDelete(computer: Computer) {

@@ -1,6 +1,6 @@
 [package]
 name = "zanshin-host-core"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "Core protocol, secure session storage and presence engine for the ZanshinDesk Windows Host"
 license = "MIT"

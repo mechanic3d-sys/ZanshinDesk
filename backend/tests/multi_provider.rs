@@ -2199,7 +2199,8 @@ async fn migration_060_preserves_legacy_google_users_devices_and_sessions() {
     .await
     .unwrap();
 
-    // 3) Apply the 0.6.0 migration, exactly as `sqlx::migrate!` does on startup.
+    // 3) Apply the 0.6.0 and 0.7.x migrations, exactly as `sqlx::migrate!` does
+    // on startup (the additive 0.7.x columns are required by the 0.7.1 API).
     sqlx::raw_sql(include_str!(
         "../migrations/20261230000001_multi_provider_auth.sql"
     ))
@@ -2207,7 +2208,19 @@ async fn migration_060_preserves_legacy_google_users_devices_and_sessions() {
     .await
     .unwrap();
     sqlx::raw_sql(include_str!(
-        "../migrations/20261231000001_github_profile_sessions.sql"
+        "../migrations/20261231000001_github_profile.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261231000002_github_profile_sessions.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20270101000001_client_device_info.sql"
     ))
     .execute(&pool)
     .await

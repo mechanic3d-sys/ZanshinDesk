@@ -1,6 +1,116 @@
 use crate::error::AppError;
-use crate::models::HostRegisterRequest;
+use crate::models::{ClientDeviceDto, HostRegisterRequest};
 use crate::security::{normalize_pairing_code, PAIRING_CODE_LEN};
+
+/// Same shape as `ClientDeviceDto` after trimming/normalising, so the database
+/// layer never sees raw user input.
+pub type ValidatedClientDevice = ClientDeviceDto;
+
+const CLIENT_DEVICE_TEXT_MAX: usize = 80;
+const CLIENT_DEVICE_PLATFORM_MAX: usize = 32;
+const CLIENT_DEVICE_OS_VERSION_MAX: usize = 32;
+
+fn normalize_device_label(
+    value: Option<&str>,
+    max_chars: usize,
+    field: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(AppError::bad_request(
+            "invalid_client_device",
+            format!("Поле clientDevice.{field} не должно превышать {max_chars} символов."),
+        ));
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(AppError::bad_request(
+            "invalid_client_device",
+            format!("Поле clientDevice.{field} содержит недопустимые управляющие символы."),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | '&' | '"' | '\'' | '\\'))
+    {
+        return Err(AppError::bad_request(
+            "invalid_client_device",
+            format!("Поле clientDevice.{field} содержит недопустимые символы."),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Validates the optional Android device info sent with a pairing-code request.
+/// Only the four user-facing fields are accepted; unknown keys are ignored by the
+/// deserializer. `None` (no `clientDevice`) stays `None` for 0.7.0 compatibility.
+pub fn validate_client_device(
+    device: Option<ClientDeviceDto>,
+) -> Result<Option<ClientDeviceDto>, AppError> {
+    let Some(device) = device else {
+        return Ok(None);
+    };
+
+    let name = normalize_device_label(device.name.as_deref(), CLIENT_DEVICE_TEXT_MAX, "name")?;
+    let model = normalize_device_label(device.model.as_deref(), CLIENT_DEVICE_TEXT_MAX, "model")?;
+    let os_version = normalize_device_label(
+        device.os_version.as_deref(),
+        CLIENT_DEVICE_OS_VERSION_MAX,
+        "osVersion",
+    )?;
+    if let Some(version) = os_version.as_deref() {
+        if !version
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ' ' | '-'))
+        {
+            return Err(AppError::bad_request(
+                "invalid_client_device",
+                "Поле clientDevice.osVersion может содержать только латинские буквы, цифры, '.', '_', '-' и пробел.",
+            ));
+        }
+    }
+
+    let platform = match device.platform.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            if raw.chars().count() > CLIENT_DEVICE_PLATFORM_MAX {
+                return Err(AppError::bad_request(
+                    "invalid_client_device",
+                    format!(
+                        "Поле clientDevice.platform не должно превышать {CLIENT_DEVICE_PLATFORM_MAX} символов."
+                    ),
+                ));
+            }
+            if !raw
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            {
+                return Err(AppError::bad_request(
+                    "invalid_client_device",
+                    "Поле clientDevice.platform может содержать только латинские буквы, цифры, '.', '_' и '-'.",
+                ));
+            }
+            Some(raw.to_ascii_lowercase())
+        }
+    };
+
+    let validated = ClientDeviceDto {
+        name,
+        model,
+        platform,
+        os_version,
+    };
+    if validated.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(validated))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ValidatedHostRegistration {
@@ -287,5 +397,96 @@ mod tests {
         assert!(validate_email_code("12345").is_err());
         assert!(validate_email_code("12345a").is_err());
         assert!(validate_email_code("1234567").is_err());
+    }
+
+    fn device(
+        name: Option<&str>,
+        model: Option<&str>,
+        platform: Option<&str>,
+        os_version: Option<&str>,
+    ) -> ClientDeviceDto {
+        ClientDeviceDto {
+            name: name.map(str::to_string),
+            model: model.map(str::to_string),
+            platform: platform.map(str::to_string),
+            os_version: os_version.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn accepts_absent_or_empty_client_device() {
+        assert!(validate_client_device(None).unwrap().is_none());
+        assert!(validate_client_device(Some(device(None, None, None, None)))
+            .unwrap()
+            .is_none());
+        assert!(
+            validate_client_device(Some(device(Some("  "), Some(""), Some(" "), Some(""))))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn normalizes_client_device_fields() {
+        let validated = validate_client_device(Some(device(
+            Some("  Vivo X300  "),
+            Some("vivo X300"),
+            Some("Android"),
+            Some("Android 16"),
+        )))
+        .unwrap()
+        .unwrap();
+        assert_eq!(validated.name.as_deref(), Some("Vivo X300"));
+        assert_eq!(validated.model.as_deref(), Some("vivo X300"));
+        assert_eq!(validated.platform.as_deref(), Some("android"));
+        assert_eq!(validated.os_version.as_deref(), Some("Android 16"));
+    }
+
+    #[test]
+    fn rejects_unsafe_client_device_fields() {
+        // Control characters in any free-text field.
+        assert!(
+            validate_client_device(Some(device(Some("Vivo\nX300"), None, None, None))).is_err()
+        );
+        assert!(validate_client_device(Some(device(None, Some("m\u{0000}"), None, None))).is_err());
+        // Too long.
+        let long = "x".repeat(81);
+        assert!(validate_client_device(Some(device(Some(&long), None, None, None))).is_err());
+        assert!(
+            validate_client_device(Some(device(None, None, None, Some(&"1".repeat(33))))).is_err()
+        );
+        // Platform is a strict token.
+        for bad in ["android; DROP TABLE computers", "андроид", "android 16"] {
+            assert!(
+                validate_client_device(Some(device(None, None, Some(bad), None))).is_err(),
+                "platform {bad:?} should be rejected"
+            );
+        }
+        // OS version allows spaces/dots/dashes but nothing else.
+        for bad in ["16<script>", "16/17", "16\u{0007}"] {
+            assert!(
+                validate_client_device(Some(device(None, None, None, Some(bad)))).is_err(),
+                "osVersion {bad:?} should be rejected"
+            );
+        }
+        // Allow-listed characters are accepted; anything outside them is rejected.
+        assert!(validate_client_device(Some(device(
+            None,
+            None,
+            Some("android_16-x.1"),
+            Some("Android 16.1 beta-2")
+        )))
+        .is_ok());
+        for bad in [
+            "Android <16>",
+            "Android & beta",
+            "\"quoted\"",
+            "Android 16 (beta)",
+        ] {
+            assert!(
+                validate_client_device(Some(device(None, None, None, Some(bad)))).is_err(),
+                "osVersion {bad:?} should be rejected"
+            );
+        }
     }
 }

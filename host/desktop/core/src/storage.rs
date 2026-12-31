@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::ClientDevice;
 use crate::error::HostError;
 
 /// Everything needed to resume Host presence after an application restart.
@@ -25,6 +26,11 @@ pub struct StoredHostSession {
     pub hostname: String,
     #[serde(default)]
     pub paired_at_ms: i64,
+    /// Last known safe info about the connected Android device. Cached so the
+    /// Host can show it immediately after a restart and refresh it from the
+    /// backend when presence resumes. Older stored sessions decode as `None`.
+    #[serde(default)]
+    pub client_device: Option<ClientDevice>,
 }
 
 impl fmt::Debug for StoredHostSession {
@@ -37,6 +43,7 @@ impl fmt::Debug for StoredHostSession {
             .field("computer_name", &self.computer_name)
             .field("hostname", &self.hostname)
             .field("paired_at_ms", &self.paired_at_ms)
+            .field("client_device", &self.client_device)
             .finish()
     }
 }
@@ -191,6 +198,12 @@ mod tests {
             computer_name: "Домашний ПК".to_string(),
             hostname: "HOME-PC".to_string(),
             paired_at_ms: 1_700_000_000_000,
+            client_device: Some(ClientDevice {
+                name: Some("Vivo X300".to_string()),
+                model: Some("vivo X300".to_string()),
+                platform: Some("android".to_string()),
+                os_version: Some("Android 16".to_string()),
+            }),
         }
     }
 
@@ -216,6 +229,29 @@ mod tests {
             decode_session(r#"{"server":"https://a","hostToken":"t","computerId":"c","computerName":"n","hostname":"h"}"#)
                 .unwrap();
         assert_eq!(decoded.paired_at_ms, 0);
+        // Sessions stored by 0.7.0 have no clientDevice and still decode.
+        assert!(decoded.client_device.is_none());
+    }
+
+    #[test]
+    fn session_with_client_device_is_saved_and_loaded() {
+        let store = MemorySessionStore::default();
+        store.save(&sample()).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .client_device
+                .as_ref()
+                .and_then(ClientDevice::display_name),
+            Some("Vivo X300")
+        );
+        assert_eq!(
+            loaded
+                .client_device
+                .as_ref()
+                .and_then(ClientDevice::platform_label),
+            Some("Android".to_string())
+        );
     }
 
     #[test]

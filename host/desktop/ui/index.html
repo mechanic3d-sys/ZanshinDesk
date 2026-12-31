@@ -20,7 +20,7 @@
         <span class="brand-mark" aria-hidden="true">Z</span>
         <span class="brand-name">ZanshinDesk</span>
       </div>
-      <span class="chip">Windows Host&nbsp;·&nbsp;0.7.0</span>
+      <span class="chip">Windows Host&nbsp;·&nbsp;0.7.1</span>
     </header>
 
     <main class="stage">
@@ -54,12 +54,6 @@
               <span class="field-label">Название компьютера <em>необязательно</em></span>
               <input id="name-input" class="input" name="name" type="text" maxlength="100"
                      placeholder="Например, Домашний ПК" spellcheck="false">
-            </label>
-
-            <label class="field">
-              <span class="field-label">Адрес сервера</span>
-              <input id="server-input" class="input" name="server" type="url" inputmode="url"
-                     placeholder="https://api.example.com" spellcheck="false" autocapitalize="off">
             </label>
 
             <button id="pair-submit" class="btn btn-primary" type="submit">
@@ -96,30 +90,86 @@
           </div>
 
           <h1 id="computer-name" class="computer-name">Компьютер</h1>
-          <p id="computer-server" class="computer-server">—</p>
 
           <div id="status-detail" class="status-detail" hidden></div>
 
-          <div class="glass info-card">
-            <div class="info-row">
-              <span class="info-key">Состояние</span>
-              <span class="info-val" id="info-state">—</span>
+          <!-- Подключённый телефон: имя, состояние и последняя активность -->
+          <div class="glass device-card" id="device-card" data-state="unknown">
+            <div class="device-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6.5" y="2.6" width="11" height="18.8" rx="2.6"/>
+                <path d="M10.6 18.2h2.8"/>
+              </svg>
+              <span class="device-indicator"></span>
             </div>
-            <div class="info-row">
-              <span class="info-key">Компьютер</span>
-              <span class="info-val" id="info-name">—</span>
-            </div>
-            <div class="info-row">
-              <span class="info-key">Сервер</span>
-              <span class="info-val mono" id="info-server">—</span>
-            </div>
-            <div class="info-row" id="info-since-row" hidden>
-              <span class="info-key">В сети уже</span>
-              <span class="info-val" id="info-since">—</span>
+            <div class="device-body">
+              <div class="device-head">
+                <span class="device-name" id="device-name">Телефон Android</span>
+                <span class="device-badge" id="device-badge" data-state="unknown">
+                  <span class="device-badge-dot" aria-hidden="true"></span>
+                  <span id="device-badge-label">Проверяем…</span>
+                </span>
+              </div>
+              <div class="device-meta" id="device-meta">Android</div>
+              <div class="device-activity" id="device-activity">Последняя активность: —</div>
+              <div class="device-last" id="device-last" hidden></div>
             </div>
           </div>
+          <p class="device-empty" id="device-empty" hidden>Подключённый телефон не указан. Привяжите компьютер кодом из приложения ZanshinDesk, чтобы телефон появился здесь.</p>
 
           <p class="hint">Компьютер появится в списке устройств приложения ZanshinDesk. Пока это приложение открыто, он остаётся в сети.</p>
+
+          <!-- Технические детали: сервер, время подключения, параметры телефона -->
+          <details class="glass details-card" id="details-card">
+            <summary>
+              <span>Технические детали</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 9l6 6 6-6"/>
+              </svg>
+            </summary>
+            <div class="details-body">
+              <div class="info-row">
+                <span class="info-key">Состояние Host</span>
+                <span class="info-val" id="info-state">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Компьютер</span>
+                <span class="info-val" id="info-name">—</span>
+              </div>
+              <div class="info-row" id="info-since-row" hidden>
+                <span class="info-key">В сети уже</span>
+                <span class="info-val" id="info-since">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Последнее подключение</span>
+                <span class="info-val" id="info-last-connected">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Телефон</span>
+                <span class="info-val" id="info-device-name">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Модель</span>
+                <span class="info-val" id="info-device-model">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Платформа</span>
+                <span class="info-val" id="info-device-platform">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">ОС телефона</span>
+                <span class="info-val" id="info-device-os">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Активность телефона</span>
+                <span class="info-val" id="info-device-activity">—</span>
+              </div>
+              <div class="info-row">
+                <span class="info-key">Сервер</span>
+                <span class="info-val mono" id="info-server">—</span>
+              </div>
+            </div>
+          </details>
 
           <button id="unpair-button" class="btn btn-danger" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

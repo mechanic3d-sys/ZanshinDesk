@@ -60,7 +60,7 @@ impl HostError {
             Self::InvalidInput { message, .. } => message.clone(),
             Self::Api { message, .. } => message.clone(),
             Self::Network(_) => {
-                "Не удалось связаться с сервером ZanshinDesk. Проверьте адрес сервера и подключение к интернету.".to_string()
+                "Не удалось связаться с сервером ZanshinDesk. Проверьте подключение к интернету и попробуйте ещё раз.".to_string()
             }
             Self::TokenRejected => {
                 "Компьютер отвязан от аккаунта или токен недействителен. Введите новый код привязки из приложения."

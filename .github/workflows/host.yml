@@ -44,6 +44,10 @@ jobs:
 
       - name: Build Windows Host and NSIS installer
         working-directory: host/desktop/src-tauri
+        env:
+          # Single build-time place to override the backend origin for the Host.
+          # Unset/empty uses the production HTTPS origin from build.rs.
+          ZANSHIN_SERVER_URL: ${{ vars.ZANSHIN_SERVER_URL }}
         run: npx --yes @tauri-apps/cli@2 build
 
       - name: Upload NSIS installer

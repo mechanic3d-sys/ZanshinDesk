@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,11 +29,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -55,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private lateinit var vm: MainViewModel
@@ -129,6 +134,16 @@ private fun App(vm: MainViewModel) {
     val session by vm.session.collectAsStateWithLifecycle()
     val pairing by vm.pairing.collectAsStateWithLifecycle()
     val deleteTarget by vm.deleteTarget.collectAsStateWithLifecycle()
+    val authNotice by vm.authNotice.collectAsStateWithLifecycle()
+    // 0.7.1: уведомление «Компьютер успешно подключён» показывается после
+    // подтверждённой backend привязки и само скрывается через несколько секунд.
+    val pairingSuccess = authNotice?.let { it.message == PAIRING_SUCCESS_MESSAGE && !it.isError } == true
+    LaunchedEffect(pairingSuccess) {
+        if (pairingSuccess) {
+            delay(4_500)
+            vm.clearAuthNotice()
+        }
+    }
     // Без входа кнопка «Добавить» ведёт на экран аккаунта, а не в диалог с ошибкой.
     val addComputer: () -> Unit = { if (auth.user == null) tab = 1 else vm.startPairing() }
 
@@ -218,6 +233,36 @@ private fun App(vm: MainViewModel) {
 
         PairingDialog(pairing, onDismiss = vm::cancelPairing, onRetry = vm::startPairing)
         DeleteDeviceDialog(deleteTarget, onDismiss = vm::cancelDeleteDialog, onConfirm = vm::confirmDelete)
+
+        // Всплывающее уведомление об успешном подключении компьютера.
+        Box(Modifier.fillMaxSize().safeDrawingPadding().padding(top = 14.dp), Alignment.TopCenter) {
+            AnimatedVisibility(
+                visible = pairingSuccess,
+                enter = fadeIn(tween(240)) + scaleIn(tween(280), .92f),
+                exit = fadeOut(tween(180))
+            ) {
+                GlassCard(Modifier.padding(horizontal = 24.dp), 20.dp) {
+                    Row(
+                        Modifier.padding(horizontal = 18.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = Online,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            PAIRING_SUCCESS_MESSAGE,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

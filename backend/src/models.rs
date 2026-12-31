@@ -169,6 +169,31 @@ pub struct ProviderStatusResponse {
     pub google: bool,
 }
 
+/// Safe, user-facing description of the Android client that requests a pairing
+/// code. It is echoed back to the account's devices so the Windows Host can show
+/// which phone is connected. It is never used to identify a device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientDeviceDto {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+}
+
+impl ClientDeviceDto {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.model.is_none()
+            && self.platform.is_none()
+            && self.os_version.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerDto {
@@ -181,6 +206,12 @@ pub struct ComputerDto {
     pub last_seen: Option<i64>,
     pub last_connected_at: Option<i64>,
     pub created_at: i64,
+    /// Android device that issued the pairing code for this computer (0.7.1).
+    pub client_device_name: Option<String>,
+    pub client_device_model: Option<String>,
+    pub client_device_platform: Option<String>,
+    pub client_device_os_version: Option<String>,
+    pub client_last_active_at: Option<i64>,
 }
 
 impl From<ComputerRow> for ComputerDto {
@@ -195,6 +226,11 @@ impl From<ComputerRow> for ComputerDto {
             last_seen: row.last_seen_at.map(to_millis),
             last_connected_at: row.last_connected_at.map(to_millis),
             created_at: to_millis(row.created_at),
+            client_device_name: row.client_device_name,
+            client_device_model: row.client_device_model,
+            client_device_platform: row.client_device_platform,
+            client_device_os_version: row.client_device_os_version,
+            client_last_active_at: row.client_last_active_at.map(to_millis),
         }
     }
 }
@@ -210,6 +246,24 @@ pub struct PairingCodeDto {
 #[serde(rename_all = "camelCase")]
 pub struct ValidatePairingRequest {
     pub code: String,
+}
+
+/// Optional body for `POST /api/v1/pairing-codes`. Older (0.7.0) clients send
+/// no body or `{}`; 0.7.1 clients add `clientDevice`. Unknown fields are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePairingCodeRequest {
+    #[serde(default)]
+    pub client_device: Option<ClientDeviceDto>,
+}
+
+impl CreatePairingCodeRequest {
+    /// `true` when the raw request body carried no usable JSON at all: empty,
+    /// whitespace, or `null`. Kept for the 0.7.0 no-body compatibility path.
+    pub fn is_absent(raw: &[u8]) -> bool {
+        let trimmed = raw.trim_ascii();
+        trimmed.is_empty() || trimmed == b"null"
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -275,6 +329,11 @@ mod tests {
             last_seen_at: None,
             last_connected_at: None,
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            client_device_name: Some("Vivo X300".into()),
+            client_device_model: Some("vivo X300".into()),
+            client_device_platform: Some("android".into()),
+            client_device_os_version: Some("Android 16".into()),
+            client_last_active_at: None,
         };
         let value = serde_json::to_value(ComputerDto::from(row)).unwrap();
         assert_eq!(value["accountId"], Uuid::nil().to_string());
@@ -282,5 +341,34 @@ mod tests {
         assert_eq!(value["lastSeen"], serde_json::Value::Null);
         assert_eq!(value["createdAt"], 1_700_000_000_000_i64);
         assert!(value.get("account_id").is_none());
+        assert_eq!(value["clientDeviceName"], "Vivo X300");
+        assert_eq!(value["clientDeviceModel"], "vivo X300");
+        assert_eq!(value["clientDevicePlatform"], "android");
+        assert_eq!(value["clientDeviceOsVersion"], "Android 16");
+        assert_eq!(value["clientLastActiveAt"], serde_json::Value::Null);
+        // No token-like fields ever leave the backend in device payloads.
+        assert!(value.get("hostToken").is_none());
+        assert!(value.get("accessToken").is_none());
+        assert!(value.get("refreshToken").is_none());
+    }
+
+    #[test]
+    fn create_pairing_code_request_is_backward_compatible() {
+        assert!(CreatePairingCodeRequest::is_absent(b""));
+        assert!(CreatePairingCodeRequest::is_absent(b"  \n\t "));
+        assert!(CreatePairingCodeRequest::is_absent(b" null "));
+        assert!(!CreatePairingCodeRequest::is_absent(b"{}"));
+
+        let legacy: CreatePairingCodeRequest = serde_json::from_str("{}").unwrap();
+        assert!(legacy.client_device.is_none());
+
+        let modern: CreatePairingCodeRequest = serde_json::from_str(
+            r#"{"clientDevice":{"name":"Vivo X300","model":"vivo X300","platform":"Android","osVersion":"Android 16","extra":"ignored"}}"#,
+        )
+        .unwrap();
+        let device = modern.client_device.unwrap();
+        assert_eq!(device.name.as_deref(), Some("Vivo X300"));
+        assert_eq!(device.platform.as_deref(), Some("Android"));
+        assert_eq!(device.os_version.as_deref(), Some("Android 16"));
     }
 }

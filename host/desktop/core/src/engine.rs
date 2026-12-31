@@ -19,15 +19,40 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::client::{send_client_ping, HostApi, WsConnectError};
+use crate::client::{send_client_ping, ClientDevice, Computer, HostApi, WsConnectError};
 use crate::error::HostError;
 use crate::protocol::{
     default_hostname, is_valid_pairing_code, normalize_computer_name, normalize_pairing_code_input,
-    normalize_server, parse_server_event, ping_interval_secs, server_origin, ServerEvent,
+    normalize_server, parse_server_event, ping_interval_secs, runtime_server_url, server_origin,
+    ServerEvent, PRODUCTION_SERVER_URL,
 };
 use crate::storage::{SessionStore, StoredHostSession};
 
+/// How often the Host re-reads `/api/v1/host/me` while the socket is live so
+/// changes made from the Android app (device renamed, phone swapped after
+/// re-pairing) appear in the Host UI without a restart.
+const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+/// Upper bound for a background presence refresh so it never delays heartbeats
+/// for long.
+const PRESENCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Refresh cadence; shortened under `cfg(test)` so integration-style engine
+/// tests don't have to wait a full production interval.
+fn presence_refresh_interval() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(300)
+    } else {
+        PRESENCE_REFRESH_INTERVAL
+    }
+}
+
 /// State shown in the desktop UI. Serialized to JSON for the WebView.
+///
+/// `HostStatus` describes this Host's presence (Connecting / Online /
+/// Reconnecting). The fields `computer_connected`, `last_connected_at`,
+/// `client_device` and `client_last_active_at` mirror the backend's separate
+/// client/presence record for this computer, so the UI can show the connected
+/// Android device without mixing it into the presence state itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "state",
@@ -45,6 +70,10 @@ pub enum HostStatus {
     Connecting {
         computer_name: String,
         server: String,
+        computer_connected: bool,
+        last_connected_at: Option<i64>,
+        client_device: Option<ClientDevice>,
+        client_last_active_at: Option<i64>,
     },
     Online {
         computer_name: String,
@@ -52,6 +81,10 @@ pub enum HostStatus {
         connected_since_ms: i64,
         heartbeat_interval_secs: u64,
         offline_after_secs: u64,
+        computer_connected: bool,
+        last_connected_at: Option<i64>,
+        client_device: Option<ClientDevice>,
+        client_last_active_at: Option<i64>,
     },
     Reconnecting {
         computer_name: String,
@@ -59,6 +92,10 @@ pub enum HostStatus {
         attempt: u32,
         retry_in_secs: u64,
         message: String,
+        computer_connected: bool,
+        last_connected_at: Option<i64>,
+        client_device: Option<ClientDevice>,
+        client_last_active_at: Option<i64>,
     },
     /// The backend rejected the stored host token (computer deleted/unlinked
     /// from the account). The local session was removed; pair again with a new
@@ -77,9 +114,43 @@ impl HostStatus {
     }
 }
 
+/// Client-device and connection facts about this computer as reported by the
+/// backend (`/api/v1/host/me`). Kept separate from `HostStatus` so the UI can
+/// distinguish "this Host is connected to the server" from "the account's
+/// backend record says the computer is online and which phone is attached".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresenceSnapshot {
+    pub computer_connected: bool,
+    pub last_connected_at: Option<i64>,
+    pub client_device: Option<ClientDevice>,
+    pub client_last_active_at: Option<i64>,
+}
+
+impl PresenceSnapshot {
+    /// Snapshot from the backend `Computer` payload.
+    pub fn from_computer(computer: &Computer) -> Self {
+        Self {
+            computer_connected: computer.is_online,
+            last_connected_at: computer.last_connected_at,
+            client_device: computer.client_device(),
+            client_last_active_at: computer.client_last_active_at,
+        }
+    }
+
+    /// Offline snapshot built from the locally cached session (used while the
+    /// socket is not connected, for example right after a Host restart).
+    pub fn from_session(session: &StoredHostSession) -> Self {
+        Self {
+            computer_connected: false,
+            last_connected_at: None,
+            client_device: session.client_device.clone(),
+            client_last_active_at: None,
+        }
+    }
+}
+
 enum EngineCommand {
     Pair {
-        server: String,
         code: String,
         name: String,
         reply: oneshot::Sender<Result<(), HostError>>,
@@ -100,11 +171,18 @@ pub struct HostEngine {
 }
 
 impl HostEngine {
-    /// Starts the supervisor task. Must be called inside a Tokio runtime.
+    /// Starts the supervisor task against the production backend. Must be
+    /// called inside a Tokio runtime.
     pub fn spawn(store: Arc<dyn SessionStore>) -> Self {
+        Self::spawn_with_server(store, runtime_server_url(PRODUCTION_SERVER_URL))
+    }
+
+    /// Starts the supervisor task with an explicit server origin. The Tauri
+    /// shell passes the build-configured URL; tests pass their mock server.
+    pub fn spawn_with_server(store: Arc<dyn SessionStore>, server: String) -> Self {
         let (status_tx, status_rx) = watch::channel(HostStatus::unpaired());
         let (command_tx, command_rx) = mpsc::channel(8);
-        tokio::spawn(supervise(store, status_tx, command_rx));
+        tokio::spawn(supervise(store, server, status_tx, command_rx));
         Self {
             status: status_rx,
             commands: command_tx,
@@ -119,11 +197,13 @@ impl HostEngine {
         self.status.clone()
     }
 
-    pub async fn pair(&self, server: String, code: String, name: String) -> Result<(), HostError> {
+    /// Pairs this computer with a one-time code from the Android app. The
+    /// server origin comes only from the build configuration (never from the
+    /// user or the UI).
+    pub async fn pair(&self, code: String, name: String) -> Result<(), HostError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .send(EngineCommand::Pair {
-                server,
                 code,
                 name,
                 reply: reply_tx,
@@ -211,6 +291,7 @@ async fn best_effort_disconnect(api: &HostApi, token: &str, wait: Duration) {
 
 async fn supervise(
     store: Arc<dyn SessionStore>,
+    configured_server: String,
     status_tx: watch::Sender<HostStatus>,
     mut command_rx: mpsc::Receiver<EngineCommand>,
 ) {
@@ -255,7 +336,7 @@ async fn supervise(
                     break;
                 };
                 match command {
-                    EngineCommand::Pair { server, code, name, reply } => {
+                    EngineCommand::Pair { code, name, reply } => {
                         if active.is_some() {
                             let error = HostError::invalid(
                                 "already_paired",
@@ -264,7 +345,7 @@ async fn supervise(
                             let _ = reply.send(Err(error));
                             continue;
                         }
-                        match pair_and_store(&store, &status_tx, &server, &code, &name).await {
+                        match pair_and_store(&store, &status_tx, &configured_server, &code, &name).await {
                             Ok(session) => {
                                 generation += 1;
                                 active = Some(spawn_session(
@@ -369,11 +450,11 @@ const UNLINKED_MESSAGE: &str =
 async fn pair_and_store(
     store: &Arc<dyn SessionStore>,
     status_tx: &watch::Sender<HostStatus>,
-    raw_server: &str,
+    configured_server: &str,
     raw_code: &str,
     raw_name: &str,
 ) -> Result<StoredHostSession, HostError> {
-    let server = normalize_server(raw_server)?;
+    let server = normalize_server(configured_server)?;
     if !is_valid_pairing_code(raw_code) {
         return Err(HostError::invalid(
             "invalid_pairing_code",
@@ -390,17 +471,20 @@ async fn pair_and_store(
 
     let api = HostApi::new(server)?;
     let registered = api.register(&code, &name, &hostname).await?;
+    let registered_hostname = registered.computer.hostname.trim().to_string();
+    let client_device = registered.computer.client_device();
     let session = StoredHostSession {
         server: origin,
         host_token: registered.host_token,
         computer_id: registered.computer.id,
         computer_name: registered.computer.name,
-        hostname: if registered.computer.hostname.trim().is_empty() {
+        hostname: if registered_hostname.is_empty() {
             hostname
         } else {
-            registered.computer.hostname
+            registered_hostname
         },
         paired_at_ms: unix_ms(),
+        client_device,
     };
 
     if let Err(error) = store.save(&session) {
@@ -413,7 +497,7 @@ async fn pair_and_store(
 }
 
 async fn run_session(
-    session: StoredHostSession,
+    mut session: StoredHostSession,
     store: Arc<dyn SessionStore>,
     status_tx: watch::Sender<HostStatus>,
 ) {
@@ -430,6 +514,9 @@ async fn run_session(
         });
         return;
     };
+    // The cached device info from the saved session is shown while the Host
+    // is offline and refreshed as soon as the backend answers `/host/me`.
+    let mut presence = PresenceSnapshot::from_session(&session);
 
     let mut attempt: u32 = 0;
     let mut first = true;
@@ -438,11 +525,24 @@ async fn run_session(
             status_tx.send_replace(HostStatus::Connecting {
                 computer_name: session.computer_name.clone(),
                 server: session.server.clone(),
+                computer_connected: presence.computer_connected,
+                last_connected_at: presence.last_connected_at,
+                client_device: presence.client_device.clone(),
+                client_last_active_at: presence.client_last_active_at,
             });
             first = false;
         }
 
-        match connect_and_serve(&api, &session, &status_tx, &mut attempt).await {
+        match connect_and_serve(
+            &api,
+            &mut session,
+            &mut presence,
+            &store,
+            &status_tx,
+            &mut attempt,
+        )
+        .await
+        {
             SessionEnd::TokenRejected => {
                 unlink_locally(&store, &status_tx);
                 return;
@@ -461,6 +561,7 @@ async fn run_session(
                     unlink_locally(&store, &status_tx);
                     return;
                 }
+                presence.computer_connected = false;
 
                 attempt = attempt.saturating_add(1);
                 let retry_secs = backoff_secs(attempt);
@@ -470,11 +571,29 @@ async fn run_session(
                     attempt,
                     retry_in_secs: retry_secs,
                     message,
+                    computer_connected: presence.computer_connected,
+                    last_connected_at: presence.last_connected_at,
+                    client_device: presence.client_device.clone(),
+                    client_last_active_at: presence.client_last_active_at,
                 });
                 tokio::time::sleep(Duration::from_secs(retry_secs)).await;
             }
         }
     }
+}
+
+/// Stores `device` on the saved session when it differs from the cached value,
+/// and updates `session` in memory so status changes carry the fresh device.
+fn persist_device_if_changed(
+    store: &Arc<dyn SessionStore>,
+    session: &mut StoredHostSession,
+    device: Option<ClientDevice>,
+) {
+    if session.client_device == device {
+        return;
+    }
+    session.client_device = device;
+    let _ = store.save(session);
 }
 
 fn unlink_locally(store: &Arc<dyn SessionStore>, status_tx: &watch::Sender<HostStatus>) {
@@ -526,9 +645,71 @@ fn friendly_socket_error(code: &str) -> String {
     }
 }
 
+/// Refreshes the presence snapshot from `GET /api/v1/host/me`. Returns the new
+/// snapshot, or `TokenRejected` when the backend no longer knows this token.
+async fn refresh_presence(
+    api: &HostApi,
+    session: &mut StoredHostSession,
+    store: &Arc<dyn SessionStore>,
+) -> Result<PresenceSnapshot, HostError> {
+    let computer = api.me(&session.host_token).await?;
+    let snapshot = PresenceSnapshot::from_computer(&computer);
+    persist_device_if_changed(store, session, snapshot.client_device.clone());
+    Ok(snapshot)
+}
+
+/// Applies a presence snapshot to the current status, keeping the Transport
+/// state (`Connecting`/`Online`/`Reconnecting` and its protocol numbers) as-is.
+fn apply_presence_status(status_tx: &watch::Sender<HostStatus>, snapshot: &PresenceSnapshot) {
+    let mut current = status_tx.borrow().clone();
+    let changed = match &mut current {
+        HostStatus::Connecting {
+            computer_connected,
+            last_connected_at,
+            client_device,
+            client_last_active_at,
+            ..
+        }
+        | HostStatus::Reconnecting {
+            computer_connected,
+            last_connected_at,
+            client_device,
+            client_last_active_at,
+            ..
+        }
+        | HostStatus::Online {
+            computer_connected,
+            last_connected_at,
+            client_device,
+            client_last_active_at,
+            ..
+        } => {
+            let changed = *computer_connected != snapshot.computer_connected
+                || *last_connected_at != snapshot.last_connected_at
+                || *client_device != snapshot.client_device
+                || *client_last_active_at != snapshot.client_last_active_at;
+            *computer_connected = snapshot.computer_connected;
+            *last_connected_at = snapshot.last_connected_at;
+            *client_device = snapshot.client_device.clone();
+            *client_last_active_at = snapshot.client_last_active_at;
+            changed
+        }
+        _ => false,
+    };
+    if changed {
+        status_tx.send_replace(current);
+    }
+}
+
+/// One live socket session. Keeps `session`/`presence` updated with what the
+/// backend reports, reconnects on loss and returns `TokenRejected` when the
+/// computer was removed from the account.
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_serve(
     api: &HostApi,
-    session: &StoredHostSession,
+    session: &mut StoredHostSession,
+    presence: &mut PresenceSnapshot,
+    store: &Arc<dyn SessionStore>,
     status_tx: &watch::Sender<HostStatus>,
     attempt: &mut u32,
 ) -> SessionEnd {
@@ -539,7 +720,13 @@ async fn connect_and_serve(
             // some proxies answer 403 for blocked upgrades.
             return match api.me(&session.host_token).await {
                 Err(HostError::TokenRejected) => SessionEnd::TokenRejected,
-                _ => {
+                Ok(computer) => {
+                    let snapshot = PresenceSnapshot::from_computer(&computer);
+                    persist_device_if_changed(store, session, snapshot.client_device.clone());
+                    *presence = snapshot;
+                    SessionEnd::Lost("Сервер отклонил подключение. Повторяем попытку…".to_string())
+                }
+                Err(_) => {
                     SessionEnd::Lost("Сервер отклонил подключение. Повторяем попытку…".to_string())
                 }
             };
@@ -584,18 +771,45 @@ async fn connect_and_serve(
     };
 
     *attempt = 0;
+
+    // The socket is connected, but the UI waits for `/api/v1/host/me` so the
+    // first Online status already carries the connected Android device info
+    // (and, if the computer was re-paired while the Host was offline, the
+    // saved server/hostname/session are refreshed before presence resumes).
+    match refresh_presence(api, session, store).await {
+        Ok(snapshot) => {
+            *presence = snapshot;
+        }
+        Err(HostError::TokenRejected) => return SessionEnd::TokenRejected,
+        Err(_) => {
+            // Keep presence going on a transient `/host/me` failure; refresh
+            // once the socket confirms Online instead.
+        }
+    }
+
     status_tx.send_replace(HostStatus::Online {
         computer_name: session.computer_name.clone(),
         server: session.server.clone(),
         connected_since_ms: unix_ms(),
         heartbeat_interval_secs,
         offline_after_secs,
+        computer_connected: presence.computer_connected,
+        last_connected_at: presence.last_connected_at,
+        client_device: presence.client_device.clone(),
+        client_last_active_at: presence.client_last_active_at,
     });
 
     let ping_period = Duration::from_secs(ping_interval_secs(heartbeat_interval_secs));
     let mut ticker = tokio::time::interval(ping_period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker.tick().await; // consume the immediate first tick
+
+    // Presence / device-info refresh cadence. The first tick is immediate so a
+    // failed `/host/me` during connect is retried right away; subsequent ticks
+    // are throttled to `PRESENCE_REFRESH_INTERVAL`.
+    let mut refresh_ticker =
+        tokio::time::interval_at(tokio::time::Instant::now(), presence_refresh_interval());
+    refresh_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     let silence_limit = Duration::from_secs(
         offline_after_secs
@@ -610,6 +824,20 @@ async fn connect_and_serve(
             _ = ticker.tick() => {
                 if send_client_ping(&mut writer).await.is_err() {
                     return SessionEnd::Lost("Не удалось отправить сигнал активности серверу.".to_string());
+                }
+            }
+            _ = refresh_ticker.tick() => {
+                match tokio::time::timeout(PRESENCE_REFRESH_TIMEOUT, refresh_presence(api, session, store)).await {
+                    Ok(Ok(snapshot)) => {
+                        if snapshot != *presence {
+                            *presence = snapshot;
+                            apply_presence_status(status_tx, presence);
+                        }
+                    }
+                    Ok(Err(HostError::TokenRejected)) => return SessionEnd::TokenRejected,
+                    // Network hiccups are expected during a live session; the
+                    // WebSocket remains the primary liveness channel.
+                    Ok(Err(_)) | Err(_) => {}
                 }
             }
             incoming = reader.next() => {
@@ -689,6 +917,10 @@ mod tests {
         offline_heartbeats: AtomicU32,
         online_heartbeats: AtomicU32,
         register_requests: Mutex<Vec<Value>>,
+        /// Safe Android device info returned by `register` and `/host/me`.
+        device: Mutex<Option<ClientDevice>>,
+        client_last_active_at: Mutex<Option<i64>>,
+        me_calls: AtomicU32,
     }
 
     fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -698,12 +930,20 @@ mod tests {
             .map(str::to_string)
     }
 
-    fn computer_json(online: bool) -> Value {
+    fn computer_json(state: &MockState, online: bool) -> Value {
+        let device = state.device.lock().unwrap().clone();
+        let device = device.unwrap_or_default();
+        let last_active = *state.client_last_active_at.lock().unwrap();
         json!({
             "id": "c1", "accountId": "a1", "name": "Домашний ПК",
             "hostname": "HOME-PC", "platform": "windows",
             "isOnline": online, "lastSeen": 1_700_000_000_000_i64,
-            "lastConnectedAt": 1_700_000_000_000_i64, "createdAt": 1_700_000_000_000_i64
+            "lastConnectedAt": 1_700_000_000_000_i64, "createdAt": 1_700_000_000_000_i64,
+            "clientDeviceName": device.name,
+            "clientDeviceModel": device.model,
+            "clientDevicePlatform": device.platform,
+            "clientDeviceOsVersion": device.os_version,
+            "clientLastActiveAt": last_active
         })
     }
 
@@ -721,7 +961,7 @@ mod tests {
             (
                 StatusCode::CREATED,
                 Json(json!({
-                    "computer": computer_json(false),
+                    "computer": computer_json(&state, false),
                     "hostToken": TOKEN,
                     "hostId": "h1"
                 })),
@@ -737,10 +977,11 @@ mod tests {
     }
 
     async fn me(State(state): State<Arc<MockState>>, headers: HeaderMap) -> Response {
+        state.me_calls.fetch_add(1, Ordering::SeqCst);
         if bearer(&headers).as_deref() == Some(&format!("Bearer {TOKEN}"))
             && state.token_valid.load(Ordering::SeqCst)
         {
-            (StatusCode::OK, Json(computer_json(true))).into_response()
+            (StatusCode::OK, Json(computer_json(&state, true))).into_response()
         } else {
             error(
                 StatusCode::UNAUTHORIZED,
@@ -772,7 +1013,7 @@ mod tests {
         }
         (
             StatusCode::OK,
-            Json(json!({"computer": computer_json(online)})),
+            Json(json!({"computer": computer_json(&state, online)})),
         )
             .into_response()
     }
@@ -881,6 +1122,16 @@ mod tests {
             computer_name: "Домашний ПК".to_string(),
             hostname: "HOME-PC".to_string(),
             paired_at_ms: 1_700_000_000_000,
+            client_device: None,
+        }
+    }
+
+    fn sample_device() -> ClientDevice {
+        ClientDevice {
+            name: Some("Vivo X300".into()),
+            model: Some("vivo X300".into()),
+            platform: Some("android".into()),
+            os_version: Some("Android 16".into()),
         }
     }
 
@@ -929,11 +1180,22 @@ mod tests {
             connected_since_ms: 42,
             heartbeat_interval_secs: 15,
             offline_after_secs: 45,
+            computer_connected: true,
+            last_connected_at: Some(1_700_000_000_000),
+            client_device: Some(sample_device()),
+            client_last_active_at: Some(1_700_000_005_000),
         };
         let json = serde_json::to_value(&online).unwrap();
         assert_eq!(json["state"], "online");
         assert_eq!(json["heartbeatIntervalSecs"], 15);
         assert_eq!(json["connectedSinceMs"], 42);
+        assert_eq!(json["computerConnected"], true);
+        assert_eq!(json["lastConnectedAt"], 1_700_000_000_000_i64);
+        assert_eq!(json["clientDevice"]["name"], "Vivo X300");
+        assert_eq!(json["clientDevice"]["model"], "vivo X300");
+        assert_eq!(json["clientDevice"]["platform"], "android");
+        assert_eq!(json["clientDevice"]["osVersion"], "Android 16");
+        assert_eq!(json["clientLastActiveAt"], 1_700_000_005_000_i64);
         assert!(!json.to_string().contains("token"));
 
         let unpaired = serde_json::to_value(HostStatus::Unpaired { notice: None }).unwrap();
@@ -945,17 +1207,76 @@ mod tests {
         assert_eq!(unlinked["state"], "unlinked");
     }
 
+    #[test]
+    fn presence_snapshot_distinguishes_host_and_client_state() {
+        let computer = Computer {
+            id: "c1".into(),
+            name: "Домашний ПК".into(),
+            hostname: "HOME-PC".into(),
+            platform: "windows".into(),
+            is_online: true,
+            last_seen: Some(10),
+            last_connected_at: Some(20),
+            created_at: 1,
+            client_device_name: Some("Vivo X300".into()),
+            client_device_model: Some("vivo X300".into()),
+            client_device_platform: Some("android".into()),
+            client_device_os_version: Some("Android 16".into()),
+            client_last_active_at: Some(30),
+        };
+        let snapshot = PresenceSnapshot::from_computer(&computer);
+        assert!(snapshot.computer_connected);
+        assert_eq!(snapshot.last_connected_at, Some(20));
+        assert_eq!(snapshot.client_last_active_at, Some(30));
+        assert_eq!(
+            snapshot
+                .client_device
+                .as_ref()
+                .and_then(ClientDevice::display_name),
+            Some("Vivo X300")
+        );
+
+        // A 0.7.0 computer payload has no device info and stays snapshottable.
+        let legacy = Computer {
+            client_device_name: None,
+            client_device_model: None,
+            client_device_platform: None,
+            client_device_os_version: None,
+            client_last_active_at: None,
+            is_online: false,
+            ..computer
+        };
+        let snapshot = PresenceSnapshot::from_computer(&legacy);
+        assert!(!snapshot.computer_connected);
+        assert!(snapshot.client_device.is_none());
+
+        // Offline snapshot from a cached session keeps the device for the UI.
+        let mut session = sample_session("http://127.0.0.1:1");
+        session.client_device = Some(sample_device());
+        let offline = PresenceSnapshot::from_session(&session);
+        assert!(!offline.computer_connected);
+        assert_eq!(
+            offline
+                .client_device
+                .as_ref()
+                .and_then(ClientDevice::display_name),
+            Some("Vivo X300")
+        );
+    }
+
     #[tokio::test]
     async fn pair_registers_stores_session_and_goes_online_with_heartbeat() {
         let state = fresh_state();
+        *state.device.lock().unwrap() = Some(sample_device());
+        *state.client_last_active_at.lock().unwrap() = Some(1_700_000_005_000);
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::default());
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server.clone());
         let mut status = engine.subscribe();
         assert_eq!(engine.status(), HostStatus::unpaired());
 
         engine
-            .pair(server.clone(), "k7m2-pq9x".into(), "  Домашний ПК ".into())
+            .pair("k7m2-pq9x".into(), "  Домашний ПК ".into())
             .await
             .unwrap();
 
@@ -965,11 +1286,20 @@ mod tests {
                 computer_name,
                 heartbeat_interval_secs,
                 offline_after_secs,
+                computer_connected,
+                last_connected_at,
+                client_device,
+                client_last_active_at,
                 ..
             } => {
                 assert_eq!(computer_name, "Домашний ПК");
                 assert_eq!(heartbeat_interval_secs, 1);
                 assert_eq!(offline_after_secs, 3);
+                // Presence came from /api/v1/host/me before Online was shown.
+                assert!(computer_connected);
+                assert_eq!(last_connected_at, Some(1_700_000_000_000));
+                assert_eq!(client_device, Some(sample_device()));
+                assert_eq!(client_last_active_at, Some(1_700_000_005_000));
             }
             other => panic!("unexpected status: {other:?}"),
         }
@@ -981,6 +1311,8 @@ mod tests {
         assert_eq!(stored.hostname, "HOME-PC");
         assert_eq!(stored.server, server);
         assert!(stored.paired_at_ms > 0);
+        // Device info from registration is cached in the saved session.
+        assert_eq!(stored.client_device, Some(sample_device()));
 
         // Registration payload matches the backend contract and normalized code.
         let requests = state.register_requests.lock().unwrap().clone();
@@ -999,6 +1331,7 @@ mod tests {
         .await
         .expect("client must send periodic pings");
         assert_eq!(state.ws_connections.load(Ordering::SeqCst), 1);
+        assert!(state.me_calls.load(Ordering::SeqCst) >= 1);
 
         // Debug output / status JSON never contain the host token.
         assert!(!format!("{stored:?}").contains(TOKEN));
@@ -1014,25 +1347,19 @@ mod tests {
         let state = fresh_state();
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::default());
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server.clone());
         let mut status = engine.subscribe();
 
         // Local validation: no network request is made for invalid input.
         let bad_code = engine
-            .pair(server.clone(), "I7M2-PQ9X".into(), "PC".into())
+            .pair("I7M2-PQ9X".into(), "PC".into())
             .await
             .unwrap_err();
         assert_eq!(bad_code.code(), "invalid_pairing_code");
         assert!(state.register_requests.lock().unwrap().is_empty());
 
-        let bad_server = engine
-            .pair("ftp://example.com".into(), "K7M2-PQ9X".into(), "PC".into())
-            .await
-            .unwrap_err();
-        assert_eq!(bad_server.code(), "invalid_server");
-
         let long_name = engine
-            .pair(server.clone(), "K7M2-PQ9X".into(), "x".repeat(101))
+            .pair("K7M2-PQ9X".into(), "x".repeat(101))
             .await
             .unwrap_err();
         assert_eq!(long_name.code(), "invalid_name");
@@ -1050,9 +1377,8 @@ mod tests {
         }
 
         // Backend error (already used code) is shown verbatim and nothing is stored.
-        assert_eq!(state.register_requests.lock().unwrap().len(), 0);
         let used = engine
-            .pair(server.clone(), "TAKEN-222".into(), "PC".into())
+            .pair("TAKEN-222".into(), "PC".into())
             .await
             .unwrap_err();
         assert_eq!(used.code(), "pairing_code_used");
@@ -1071,6 +1397,36 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        // A misconfigured server origin cannot be fixed in the UI and the
+        // engine reports a clear error before touching the network.
+        let bad_engine = HostEngine::spawn_with_server(store.clone(), "ftp://example.com".into());
+        let mut bad_status = bad_engine.subscribe();
+        let bad_server = bad_engine
+            .pair("K7M2-PQ9X".into(), "PC".into())
+            .await
+            .unwrap_err();
+        assert_eq!(bad_server.code(), "invalid_server");
+        assert_eq!(
+            bad_server.user_message(),
+            "Адрес сервера должен начинаться с http:// или https://."
+        );
+        assert!(store.load().unwrap().is_none());
+        let current = wait_for(&mut bad_status, |s| {
+            matches!(s, HostStatus::Unpaired { .. })
+        })
+        .await;
+        match current {
+            HostStatus::Unpaired { notice } => {
+                assert!(notice.is_some());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // The bad server never produced a network request: the only registration
+        // attempt is the earlier "used code" one against the mock.
+        assert_eq!(state.register_requests.lock().unwrap().len(), 1);
+        bad_engine.shutdown().await;
+        engine.shutdown().await;
     }
 
     #[tokio::test]
@@ -1078,12 +1434,12 @@ mod tests {
         let state = fresh_state();
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store);
+        let engine = HostEngine::spawn_with_server(store, server);
         let mut status = engine.subscribe();
         wait_for(&mut status, is_online).await;
 
         let error = engine
-            .pair(server, "K7M2-PQ9X".into(), "PC".into())
+            .pair("K7M2-PQ9X".into(), "PC".into())
             .await
             .unwrap_err();
         assert_eq!(error.code(), "already_paired");
@@ -1097,7 +1453,7 @@ mod tests {
         state.close_first_socket.store(true, Ordering::SeqCst);
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server);
         let mut status = engine.subscribe();
 
         wait_for(&mut status, is_online).await;
@@ -1140,7 +1496,7 @@ mod tests {
         state.token_valid.store(false, Ordering::SeqCst);
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server);
         let mut status = engine.subscribe();
 
         let unlinked = wait_for(&mut status, |s| matches!(s, HostStatus::Unlinked { .. })).await;
@@ -1163,7 +1519,7 @@ mod tests {
         let state = fresh_state();
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server);
         let mut status = engine.subscribe();
         wait_for(&mut status, is_online).await;
 
@@ -1188,7 +1544,7 @@ mod tests {
         let state = fresh_state();
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server.clone());
         let mut status = engine.subscribe();
         wait_for(&mut status, is_online).await;
 
@@ -1202,10 +1558,7 @@ mod tests {
         assert_eq!(current, HostStatus::unpaired());
 
         // After unpairing, a new pairing works and stores a fresh session.
-        engine
-            .pair(server, "K7M2-PQ9X".into(), "".into())
-            .await
-            .unwrap();
+        engine.pair("K7M2-PQ9X".into(), "".into()).await.unwrap();
         wait_for(&mut status, is_online).await;
         assert!(store.load().unwrap().is_some());
         engine.shutdown().await;
@@ -1216,7 +1569,7 @@ mod tests {
         let state = fresh_state();
         let server = spawn_mock(state.clone()).await;
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server.clone());
         let mut status = engine.subscribe();
         wait_for(&mut status, is_online).await;
 
@@ -1226,7 +1579,7 @@ mod tests {
         assert_eq!(store.load().unwrap(), Some(sample_session(&server)));
 
         // Restart (new engine over the same store) resumes Online without pairing.
-        let restarted = HostEngine::spawn(store.clone());
+        let restarted = HostEngine::spawn_with_server(store.clone(), server);
         let mut restarted_status = restarted.subscribe();
         wait_for(&mut restarted_status, is_online).await;
         assert_eq!(state.ws_connections.load(Ordering::SeqCst), 2);
@@ -1244,7 +1597,7 @@ mod tests {
         drop(listener);
         let server = format!("http://127.0.0.1:{dead_port}");
         let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
-        let engine = HostEngine::spawn(store.clone());
+        let engine = HostEngine::spawn_with_server(store.clone(), server);
         let mut status = engine.subscribe();
 
         let reconnecting = wait_for(&mut status, |s| {
@@ -1256,6 +1609,168 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert!(store.load().unwrap().is_some());
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn device_info_refreshes_after_reconnect_and_survives_host_restart() {
+        let state = fresh_state();
+        let server = spawn_mock(state.clone()).await;
+        let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
+        let engine = HostEngine::spawn_with_server(store.clone(), server.clone());
+        let mut status = engine.subscribe();
+
+        // The mock server reports the phone; the Online status carries it.
+        *state.device.lock().unwrap() = Some(sample_device());
+        *state.client_last_active_at.lock().unwrap() = Some(1_700_000_005_000);
+        let online = wait_for(&mut status, is_online).await;
+        match &online {
+            HostStatus::Online {
+                client_device,
+                client_last_active_at,
+                last_connected_at,
+                ..
+            } => {
+                assert_eq!(client_device.as_ref(), Some(&sample_device()));
+                assert_eq!(*client_last_active_at, Some(1_700_000_005_000));
+                assert_eq!(*last_connected_at, Some(1_700_000_000_000));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            store.load().unwrap().unwrap().client_device,
+            Some(sample_device())
+        );
+
+        // Restart: the cached device is visible immediately in Connecting (before
+        // the backend answers) and then confirmed Online with the same data.
+        engine.shutdown().await;
+        let restarted = HostEngine::spawn_with_server(store.clone(), server);
+        let mut restarted_status = restarted.subscribe();
+
+        // While offline the Host shows the cached device and the Connecting
+        // state (transport not yet confirmed, client record not online).
+        let connecting = wait_for(&mut restarted_status, |s| {
+            matches!(s, HostStatus::Connecting { .. })
+        })
+        .await;
+        match connecting {
+            HostStatus::Connecting {
+                computer_connected,
+                client_device,
+                last_connected_at,
+                ..
+            } => {
+                assert!(!computer_connected);
+                assert!(last_connected_at.is_none());
+                assert_eq!(client_device, Some(sample_device()));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let online = wait_for(&mut restarted_status, is_online).await;
+        match online {
+            HostStatus::Online {
+                computer_connected,
+                client_device,
+                ..
+            } => {
+                assert!(computer_connected);
+                assert_eq!(client_device, Some(sample_device()));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn re_pairing_from_android_updates_device_info_while_host_is_online() {
+        let state = fresh_state();
+        let server = spawn_mock(state.clone()).await;
+        let store = Arc::new(MemorySessionStore::new(Some(sample_session(&server))));
+        // Start with the legacy (0.7.0) device info the Android side sent at
+        // pairing time; the first `/host/me` fetch picks it up even while the
+        // Host is already online.
+        let first_device = ClientDevice {
+            name: Some("Vivo X300".into()),
+            model: Some("vivo X300".into()),
+            platform: Some("android".into()),
+            os_version: Some("Android 16".into()),
+        };
+        *state.device.lock().unwrap() = Some(first_device.clone());
+        *state.client_last_active_at.lock().unwrap() = Some(1_700_000_005_000);
+        let engine = HostEngine::spawn_with_server(store.clone(), server);
+        let mut status = engine.subscribe();
+
+        let online = wait_for(&mut status, |s| match s {
+            HostStatus::Online {
+                client_device,
+                computer_connected,
+                last_connected_at,
+                ..
+            } => {
+                *client_device == Some(first_device.clone())
+                    && *computer_connected
+                    && last_connected_at.is_some()
+            }
+            _ => false,
+        })
+        .await;
+        match online {
+            HostStatus::Online {
+                client_device,
+                client_last_active_at,
+                ..
+            } => {
+                assert_eq!(client_device, Some(first_device.clone()));
+                assert_eq!(client_last_active_at, Some(1_700_000_005_000));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            store.load().unwrap().unwrap().client_device,
+            Some(first_device.clone())
+        );
+
+        // While the Host is already online, the Android app pairs again from a
+        // different phone: `/host/me` now reports the new device and activity.
+        let new_device = ClientDevice {
+            name: Some("Pixel 9 Pro".into()),
+            model: Some("Pixel 9 Pro".into()),
+            platform: Some("android".into()),
+            os_version: Some("Android 17".into()),
+        };
+        *state.device.lock().unwrap() = Some(new_device.clone());
+        *state.client_last_active_at.lock().unwrap() = Some(1_700_000_099_000);
+
+        let updated = wait_for(&mut status, |s| match s {
+            HostStatus::Online {
+                client_device,
+                client_last_active_at,
+                ..
+            } => {
+                client_device.as_ref() == Some(&new_device)
+                    && *client_last_active_at == Some(1_700_000_099_000)
+            }
+            _ => false,
+        })
+        .await;
+        match updated {
+            HostStatus::Online {
+                computer_connected,
+                client_device,
+                ..
+            } => {
+                assert!(computer_connected);
+                assert_eq!(client_device, Some(new_device.clone()));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // The updated device is persisted for the next Host restart.
+        assert_eq!(
+            store.load().unwrap().unwrap().client_device,
+            Some(new_device)
+        );
         engine.shutdown().await;
     }
 }

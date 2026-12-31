@@ -197,6 +197,15 @@ impl TestApp {
         body
     }
 
+    async fn create_pairing_code_with_device(
+        &self,
+        access_token: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.post("/api/v1/pairing-codes", Some(access_token), body)
+            .await
+    }
+
     async fn register_host(&self, pairing_code: &str, hostname: &str) -> (StatusCode, Value) {
         self.post(
             "/api/v1/hosts/register",
@@ -830,4 +839,258 @@ impl HostGet for TestApp {
         let value: Value = response.json().await.unwrap_or(Value::Null);
         (status, value)
     }
+}
+
+#[sqlx::test]
+async fn pairing_code_stores_and_exposes_safe_client_device_info(pool: PgPool) {
+    let app = TestApp::start(pool, test_config()).await;
+    let alice = app.login("alice-google-token").await;
+    let access = alice["accessToken"].as_str().unwrap();
+
+    // 0.7.1 Android client sends safe device info with the pairing code.
+    let (status, code) = app
+        .create_pairing_code_with_device(
+            access,
+            json!({
+                "clientDevice": {
+                    "name": "Vivo X300",
+                    "model": "vivo X300",
+                    "platform": "Android",
+                    "osVersion": "Android 16",
+                    // Unknown fields must be ignored and never persisted.
+                    "ip": "203.0.113.7",
+                    "serial": "SN-SECRET-123",
+                    "manufacturer": "vivo"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{code}");
+    let pairing_code = code["code"].as_str().unwrap();
+    // The code response itself only contains the code and expiry, no device echo.
+    assert!(code.get("clientDevice").is_none());
+
+    let (status, host) = app.register_host(pairing_code, "desk-1").await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    let host_token = host["hostToken"].as_str().unwrap().to_string();
+    let computer_id = host["computer"]["id"].as_str().unwrap().to_string();
+
+    // The registering Host receives its computer info without any tokens beyond
+    // the one-time hostToken issued to it, and never any refresh/access tokens.
+    assert_eq!(host["computer"]["clientDeviceName"], "Vivo X300");
+    assert_eq!(host["computer"]["clientDeviceModel"], "vivo X300");
+    // Platform token is lowercased by validation.
+    assert_eq!(host["computer"]["clientDevicePlatform"], "android");
+    assert_eq!(host["computer"]["clientDeviceOsVersion"], "Android 16");
+    assert!(host["computer"]["clientLastActiveAt"].as_i64().is_some());
+    assert!(host.get("accessToken").is_none());
+    assert!(host.get("refreshToken").is_none());
+    assert!(host["computer"].get("hostToken").is_none());
+    assert!(host["computer"].get("ip").is_none());
+    assert!(host["computer"].get("serial").is_none());
+    assert!(host["computer"].get("manufacturer").is_none());
+
+    // The account's Android device list shows the same computer with device info.
+    let (status, list) = app.get("/api/v1/computers", access).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = &list.as_array().unwrap()[0];
+    assert_eq!(listed["id"], computer_id.as_str());
+    assert_eq!(listed["clientDeviceName"], "Vivo X300");
+    assert_eq!(listed["clientDevicePlatform"], "android");
+    assert!(listed.get("refreshToken").is_none());
+    assert!(listed.get("accessToken").is_none());
+    assert!(listed.get("hostToken").is_none());
+
+    // `/api/v1/host/me` returns only the Host's own computer and stays in sync.
+    let (status, me) = app.get_host("/api/v1/host/me", &host_token).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["id"], computer_id.as_str());
+    assert_eq!(me["clientDeviceName"], "Vivo X300");
+    assert_eq!(me["clientDevicePlatform"], "android");
+
+    // Another account's pairing request and computer list never see Alice's data.
+    let bob = app.login("bob-google-token").await;
+    let bob_access = bob["accessToken"].as_str().unwrap();
+    let (_, bob_list) = app.get("/api/v1/computers", bob_access).await;
+    assert_eq!(bob_list, json!([]));
+
+    // Stored row contains only the four allow-listed fields; unknown keys and
+    // token-like strings were never written.
+    let row: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT client_device_name, client_device_model, client_device_platform, client_device_os_version
+         FROM computers WHERE id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(&computer_id).unwrap())
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0.as_deref(), Some("Vivo X300"));
+    assert_eq!(row.1.as_deref(), Some("vivo X300"));
+    assert_eq!(row.2.as_deref(), Some("android"));
+    assert_eq!(row.3.as_deref(), Some("Android 16"));
+}
+
+#[sqlx::test]
+async fn pairing_code_device_info_is_optional_and_validated(pool: PgPool) {
+    let app = TestApp::start(pool, test_config()).await;
+    let alice = app.login("alice-google-token").await;
+    let access = alice["accessToken"].as_str().unwrap();
+
+    // 0.7.0 compatibility: `{}` keeps working and leaves device info empty.
+    let code = app.create_pairing_code(access).await;
+    let (status, host) = app
+        .register_host(code["code"].as_str().unwrap(), "old-host")
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    assert!(host["computer"]["clientDeviceName"].is_null());
+    assert!(host["computer"]["clientDevicePlatform"].is_null());
+    // A legacy 0.7.0 pairing records when the computer was paired, even without
+    // device fields; only the device name/model/platform/osVersion stay NULL.
+    assert!(host["computer"]["clientLastActiveAt"].as_i64().is_some());
+
+    // Empty `clientDevice` object is treated as absent.
+    let (status, code) = app
+        .create_pairing_code_with_device(access, json!({ "clientDevice": {} }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{code}");
+    let (status, host) = app
+        .register_host(code["code"].as_str().unwrap(), "old-host-2")
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    assert!(host["computer"]["clientDeviceName"].is_null());
+
+    // Invalid device values are rejected with a stable error code.
+    let (status, body) = app
+        .create_pairing_code_with_device(access, json!({ "clientDevice": { "name": "bad\nname" } }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_client_device");
+
+    let (status, body) = app
+        .create_pairing_code_with_device(
+            access,
+            json!({ "clientDevice": { "platform": "android; DROP TABLE computers" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_client_device");
+
+    // Too long fields are rejected.
+    let (status, body) = app
+        .create_pairing_code_with_device(
+            access,
+            json!({ "clientDevice": { "model": "x".repeat(81) } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_client_device");
+
+    // Malformed JSON is rejected, not silently ignored.
+    let response = app
+        .http
+        .post(app.url("/api/v1/pairing-codes"))
+        .bearer_auth(access)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_json");
+
+    // ...and no pairing code rows were created for the rejected requests.
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pairing_codes")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[sqlx::test]
+async fn re_pairing_refreshes_device_info_and_activity_time(pool: PgPool) {
+    let app = TestApp::start(pool, test_config()).await;
+    let alice = app.login("alice-google-token").await;
+    let access = alice["accessToken"].as_str().unwrap();
+
+    let (_, first) = app
+        .create_pairing_code_with_device(
+            access,
+            json!({ "clientDevice": {
+                "name": "Vivo X300",
+                "model": "vivo X300",
+                "platform": "android",
+                "osVersion": "Android 16"
+            } }),
+        )
+        .await;
+    let (status, host) = app
+        .register_host(first["code"].as_str().unwrap(), "desk-1")
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    let host_token = host["hostToken"].as_str().unwrap().to_string();
+    let computer_id = host["computer"]["id"].as_str().unwrap().to_string();
+    let first_active = host["computer"]["clientLastActiveAt"].as_i64().unwrap();
+
+    // Force the timestamp into the past so the refresh is observable.
+    sqlx::query(
+        "UPDATE computers SET client_last_active_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(&computer_id).unwrap())
+    .execute(&app.state.pool)
+    .await
+    .unwrap();
+
+    // Re-pairing from an updated Android client refreshes the device name/model
+    // and the last-activity timestamp for the account's computers.
+    let (status, second) = app
+        .create_pairing_code_with_device(
+            access,
+            json!({ "clientDevice": {
+                "name": "Vivo X300 Pro",
+                "model": "vivo X300 Pro",
+                "platform": "android",
+                "osVersion": "Android 17"
+            } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+
+    let (status, me) = app.get_host("/api/v1/host/me", &host_token).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["clientDeviceName"], "Vivo X300 Pro");
+    assert_eq!(me["clientDeviceModel"], "vivo X300 Pro");
+    assert_eq!(me["clientDeviceOsVersion"], "Android 17");
+    let refreshed_active = me["clientLastActiveAt"].as_i64().unwrap();
+    assert!(
+        refreshed_active >= first_active,
+        "activity timestamp should not go backwards"
+    );
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    assert!(
+        (now_ms - refreshed_active).abs() < 60_000,
+        "activity timestamp should be refreshed to ~now"
+    );
+
+    // Re-pairing a second computer with the same code body works and keeps the
+    // first computer's fields until it is refreshed by the next code.
+    let (status, host_two) = app
+        .register_host(second["code"].as_str().unwrap(), "desk-2")
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host_two}");
+    assert_eq!(host_two["computer"]["clientDeviceName"], "Vivo X300 Pro");
+    assert_eq!(host_two["computer"]["clientDeviceOsVersion"], "Android 17");
+    assert!(host_two["computer"]["clientLastActiveAt"]
+        .as_i64()
+        .is_some());
+
+    // A pairing code created without device info still bumps activity time but
+    // does not erase previously captured device fields.
+    let (status, legacy) = app.create_pairing_code_with_device(access, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{legacy}");
+    let (status, me) = app.get_host("/api/v1/host/me", &host_token).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["clientDeviceName"], "Vivo X300 Pro");
+    assert_eq!(me["clientDeviceOsVersion"], "Android 17");
 }

@@ -67,6 +67,10 @@ private data class EmailVerifyRequest(val email: String, val code: String, val m
 @Serializable
 private data class UnlinkIdentityRequest(val confirm: Boolean)
 
+/** 0.7.1: тело запроса кода привязки с безопасными данными телефона. */
+@Serializable
+private data class CreatePairingCodeRequest(val clientDevice: ClientDeviceInfo)
+
 @Serializable
 private data class IdentitiesEnvelope(val identities: List<AuthIdentity>)
 
@@ -238,8 +242,10 @@ class BackendApi(
     suspend fun fetchComputers(): List<Computer> =
         HttpJson.decodeFromString(authorizedExecute("GET", "/api/v1/computers"))
 
-    suspend fun createPairingCode(): PairingCode =
-        HttpJson.decodeFromString(authorizedExecute("POST", "/api/v1/pairing-codes"))
+    suspend fun createPairingCode(device: ClientDeviceInfo? = null): PairingCode {
+        val body = device?.let { HttpJson.encodeToString(CreatePairingCodeRequest(clientDevice = it)) }
+        return HttpJson.decodeFromString(authorizedExecute("POST", "/api/v1/pairing-codes", body))
+    }
 
     suspend fun deleteComputer(computerId: String) {
         authorizedExecute("DELETE", "/api/v1/computers/$computerId")

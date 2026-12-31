@@ -13,7 +13,87 @@ use crate::error::HostError;
 pub const PAIRING_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const PAIRING_CODE_LEN: usize = 8;
 
+/// Production backend origin. This is the single default used when the Tauri
+/// build script does not receive a `ZANSHIN_SERVER_URL` override; the pairing
+/// UI never asks the user for a server address.
+pub const PRODUCTION_SERVER_URL: &str = "https://zanshindesk.onrender.com";
+
+/// Environment variable that lets developers point debug builds at a local
+/// backend. Release builds ignore it entirely, and it is never exposed in the
+/// UI.
+pub const DEV_SERVER_URL_ENV: &str = "ZANSHIN_DEV_SERVER_URL";
+
 const MAX_SERVER_URL_LEN: usize = 512;
+
+/// True when the URL host is localhost, a loopback IP, or the unspecified
+/// address (`0.0.0.0` / `::`). Used to make sure production builds never talk
+/// to a development backend by accident.
+pub fn is_loopback_host(server: &Url) -> bool {
+    let Some(host) = server.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(&host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+/// Resolves the server origin for the Host. An empty `configured` value falls
+/// back to [`PRODUCTION_SERVER_URL`]; release builds reject non-HTTPS and
+/// loopback addresses so a misconfigured build cannot leak traffic to a local
+/// development server.
+pub fn resolve_server_url(configured: &str) -> Result<Url, HostError> {
+    let raw = configured.trim();
+    let candidate = if raw.is_empty() {
+        PRODUCTION_SERVER_URL
+    } else {
+        raw
+    };
+    let server = normalize_server(candidate)?;
+    if !cfg!(debug_assertions) {
+        if server.scheme() != "https" {
+            return Err(HostError::invalid(
+                "invalid_server",
+                "Сервер ZanshinDesk должен использовать защищённое соединение HTTPS.",
+            ));
+        }
+        if is_loopback_host(&server) {
+            return Err(HostError::invalid(
+                "invalid_server",
+                "Локальный адрес сервера запрещён в этой сборке ZanshinDesk Host.",
+            ));
+        }
+    }
+    Ok(server)
+}
+
+/// Runtime server resolution used by the Tauri shell. Release builds always use
+/// the URL compiled in by the build script; debug builds additionally honour
+/// the developer-only [`DEV_SERVER_URL_ENV`] override.
+pub fn runtime_server_url(compiled: &str) -> String {
+    if cfg!(debug_assertions) {
+        if let Ok(override_url) = std::env::var(DEV_SERVER_URL_ENV) {
+            let trimmed = override_url.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let trimmed = compiled.trim();
+    if trimmed.is_empty() {
+        PRODUCTION_SERVER_URL.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Validates and normalizes the backend origin (`http://`/`https://`, no path,
 /// query or fragment). Returns the origin with a trailing slash (url crate
@@ -391,5 +471,76 @@ mod tests {
         );
         assert!(normalize_computer_name(&"x".repeat(101), "HOME-PC").is_err());
         assert!(normalize_computer_name("PC\u{0000}", "HOME-PC").is_err());
+    }
+
+    #[test]
+    fn production_server_url_is_https_and_not_local() {
+        let server = resolve_server_url("").unwrap();
+        assert_eq!(server_origin(&server), PRODUCTION_SERVER_URL);
+        assert_eq!(server.scheme(), "https");
+        assert!(!is_loopback_host(&server));
+        assert_eq!(
+            server_origin(&resolve_server_url("   ").unwrap()),
+            PRODUCTION_SERVER_URL
+        );
+        // The constant itself is a bare origin without a path.
+        assert_eq!(
+            normalize_server(PRODUCTION_SERVER_URL).unwrap().as_str(),
+            format!("{PRODUCTION_SERVER_URL}/")
+        );
+    }
+
+    #[test]
+    fn loopback_detection_covers_localhost_and_ip_literals() {
+        for local in [
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://localhost.",
+            "http://api.localhost",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.2",
+            "http://[::1]:8080",
+            "http://0.0.0.0:8080",
+            "http://[::]",
+        ] {
+            let server = normalize_server(local).unwrap();
+            assert!(is_loopback_host(&server), "should be loopback: {local}");
+        }
+        for remote in [
+            "https://zanshindesk.onrender.com",
+            "https://api.example.com",
+            "http://192.168.1.10:8080",
+            "https://10.0.0.5",
+        ] {
+            let server = normalize_server(remote).unwrap();
+            assert!(
+                !is_loopback_host(&server),
+                "should not be loopback: {remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_server_url_allows_dev_origins_only_in_debug_builds() {
+        // Debug builds (used by `cargo test`) may resolve a local override.
+        let local = resolve_server_url("http://127.0.0.1:8080").unwrap();
+        if cfg!(debug_assertions) {
+            assert_eq!(server_origin(&local), "http://127.0.0.1:8080");
+        } else {
+            let error = resolve_server_url("http://127.0.0.1:8080").unwrap_err();
+            assert_eq!(error.code(), "invalid_server");
+        }
+        // Malformed values are always rejected.
+        assert!(resolve_server_url("not a url").is_err());
+    }
+
+    #[test]
+    fn runtime_server_url_uses_compiled_default_without_override() {
+        // Without the developer env var, the compiled production URL wins.
+        let resolved = runtime_server_url(PRODUCTION_SERVER_URL);
+        assert_eq!(resolved, PRODUCTION_SERVER_URL);
+        // Empty compiled values still fall back to production, never to localhost.
+        assert_eq!(runtime_server_url(""), PRODUCTION_SERVER_URL);
+        assert_eq!(runtime_server_url("   "), PRODUCTION_SERVER_URL);
     }
 }

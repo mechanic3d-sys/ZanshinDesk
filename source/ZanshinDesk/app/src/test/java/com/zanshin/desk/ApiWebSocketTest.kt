@@ -287,7 +287,8 @@ class ApiWebSocketTest {
             throw IllegalStateException("Unexpected WebSocket setup failure")
         }
 
-        override suspend fun createPairingCode(): PairingCode = PairingCode("AAAA-BBBB", 1)
+        override suspend fun createPairingCode(device: ClientDeviceInfo?): PairingCode =
+            PairingCode("AAAA-BBBB", 1)
 
         override suspend fun delete(computerId: String) = Unit
     }
