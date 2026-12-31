@@ -19,8 +19,8 @@ android {
         applicationId = "com.zanshin.desk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.7.1"
+        versionCode = 10
+        versionName = "0.8.0"
 
         // ZANSHIN_BACKEND_URL and ZANSHIN_GOOGLE_WEB_CLIENT_ID can be supplied through
         // Gradle properties (-P...) or environment variables. They are not secrets.
@@ -61,6 +61,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // WebRTC (H.264/VP8/Hardware MediaCodec) для трансляции экрана Windows Host.
+    implementation("io.github.webrtc-sdk:android:137.7151.05")
 
     // OAuth 2.0 (Яндекс ID, GitHub) открывается в системном браузере через Custom Tabs.
     // Встроенный WebView не используется.

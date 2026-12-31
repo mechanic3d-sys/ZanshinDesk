@@ -1,0 +1,448 @@
+package com.zanshin.desk
+
+import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+
+/**
+ * Чистые (без Android/WebRTC) модели и помощники сигнального протокола
+ * трансляции экрана. Вынесены отдельно, чтобы покрываться JVM-тестами
+ * без загрузки нативной библиотеки WebRTC.
+ */
+
+data class IceServerConfig(
+    val urls: List<String>,
+    val username: String? = null,
+    val credential: String? = null
+)
+
+data class IceCandidatePayload(
+    val candidate: String,
+    val sdpMid: String? = null,
+    val sdpMLineIndex: Int? = null
+)
+
+sealed interface SignalMessage {
+    data class SessionCreated(
+        val sessionId: String,
+        val iceServers: List<IceServerConfig>
+    ) : SignalMessage
+
+    data class Answer(val sdp: String) : SignalMessage
+
+    data class Ice(val candidate: IceCandidatePayload) : SignalMessage
+
+    data class StreamState(
+        val state: String,
+        val width: Int? = null,
+        val height: Int? = null,
+        val fps: Int? = null,
+        val encoder: String? = null,
+        val message: String? = null
+    ) : SignalMessage
+
+    data class Error(val code: String, val message: String? = null) : SignalMessage
+
+    data class PeerLeft(val reason: String? = null) : SignalMessage
+
+    data class Unknown(val type: String? = null) : SignalMessage
+}
+
+private val SignalingJson = Json { ignoreUnknownKeys = true }
+
+private fun JsonObject.string(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull
+
+private fun JsonObject.int(key: String): Int? =
+    string(key)?.toIntOrNull()
+
+/** Разбирает входящее сообщение сигнального WebSocket (от backend или Host). */
+fun parseSignalMessage(raw: String): SignalMessage? {
+    val obj = runCatching { SignalingJson.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        ?: return null
+    return when (val type = obj.string("type")) {
+        "session_created" -> SignalMessage.SessionCreated(
+            sessionId = obj.string("sessionId").orEmpty(),
+            iceServers = parseIceServers(obj["iceServers"])
+        )
+        "answer" -> obj.string("sdp")?.let { SignalMessage.Answer(it) }
+            ?: SignalMessage.Unknown(type)
+        "ice" -> parseIceCandidatePayload(obj["candidate"])?.let { SignalMessage.Ice(it) }
+            ?: SignalMessage.Unknown(type)
+        "stream_state" -> {
+            val state = obj.string("state")
+            if (state == null) {
+                SignalMessage.Unknown(type)
+            } else {
+                SignalMessage.StreamState(
+                    state = state,
+                    width = obj.int("width"),
+                    height = obj.int("height"),
+                    fps = obj.int("fps"),
+                    encoder = obj.string("encoder"),
+                    message = obj.string("message")
+                )
+            }
+        }
+        "error" -> SignalMessage.Error(
+            code = obj.string("code").orEmpty(),
+            message = obj.string("message")
+        )
+        "peer_left" -> SignalMessage.PeerLeft(obj.string("reason"))
+        else -> SignalMessage.Unknown(type)
+    }
+}
+
+/** Поддерживает и `urls: ["stun:..."]`, и одиночный `urls: "stun:..."`. */
+fun parseIceServers(element: JsonElement?): List<IceServerConfig> {
+    val array = element as? JsonArray ?: return emptyList()
+    return array.mapNotNull { item ->
+        val obj = item as? JsonObject ?: return@mapNotNull null
+        val urls = when (val raw = obj["urls"] ?: obj["url"]) {
+            is JsonArray -> raw.mapNotNull { entry ->
+                (entry as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            is JsonPrimitive -> listOfNotNull(raw.contentOrNull?.takeIf { it.isNotBlank() })
+            else -> emptyList()
+        }
+        if (urls.isEmpty()) return@mapNotNull null
+        IceServerConfig(
+            urls = urls,
+            username = obj.string("username")?.takeIf { it.isNotEmpty() },
+            credential = obj.string("credential")?.takeIf { it.isNotEmpty() }
+        )
+    }
+}
+
+private fun parseIceCandidatePayload(element: JsonElement?): IceCandidatePayload? {
+    val obj = element as? JsonObject ?: return null
+    val candidate = obj.string("candidate") ?: return null
+    return IceCandidatePayload(
+        candidate = candidate,
+        sdpMid = obj.string("sdpMid"),
+        sdpMLineIndex = obj.int("sdpMLineIndex")
+    )
+}
+
+/** Исходящий offer для backend: обёртка `{"type":"offer","sdp":...}` без лишних полей. */
+fun offerSignal(sdp: String): String = buildJsonObject {
+    put("type", "offer")
+    put("sdp", sdp)
+}.toString()
+
+/** Исходящий trickle ICE; null-поля опускаются, чтобы не слать пустые значения. */
+fun iceSignal(candidate: IceCandidatePayload): String = buildJsonObject {
+    put("type", "ice")
+    put("candidate", buildJsonObject {
+        put("candidate", candidate.candidate)
+        candidate.sdpMid?.let { put("sdpMid", it) }
+        candidate.sdpMLineIndex?.let { put("sdpMLineIndex", it) }
+    })
+}.toString()
+
+const val FRIENDLY_HOST_OFFLINE = "Компьютер не в сети или не запущен ZanshinDesk Host."
+const val FRIENDLY_BUSY = "К этому компьютеру уже подключён другой клиент. Попробуйте позже."
+const val FRIENDLY_SESSION_EXPIRED = "Сессия истекла. Войдите в аккаунт снова."
+const val FRIENDLY_COMPUTER_NOT_FOUND = "Компьютер не найден или уже удалён."
+const val FRIENDLY_GENERIC_CONNECT_ERROR = "Не удалось подключиться к компьютеру. Попробуйте ещё раз."
+
+fun friendlySignalingError(code: String?, message: String? = null): String = when (code) {
+    "host_offline", "host_unavailable" -> FRIENDLY_HOST_OFFLINE
+    "busy" -> FRIENDLY_BUSY
+    "token_expired", "access_token_expired", "unauthorized" -> FRIENDLY_SESSION_EXPIRED
+    "device_not_found", "not_found" -> FRIENDLY_COMPUTER_NOT_FOUND
+    "payload_too_large" -> "Сигнальное сообщение слишком большое."
+    "session_mismatch", "session_not_found" -> "Сессия трансляции больше не активна."
+    "unsupported_message", "invalid_message" -> "Некорректное сигнальное сообщение."
+    else -> message?.takeIf { it.isNotBlank() } ?: FRIENDLY_GENERIC_CONNECT_ERROR
+}
+
+/** Коды закрытия сигнального WebSocket, при которых переподключение бессмысленно. */
+const val WS_CLOSE_TOKEN_EXPIRED = 4001
+const val WS_CLOSE_SESSION_ENDED = 4002
+const val WS_CLOSE_HOST_OFFLINE = 4004
+const val WS_CLOSE_BUSY = 4009
+
+const val BASE_RECONNECT_DELAY_MS = 500L
+const val MAX_RECONNECT_DELAY_MS = 8_000L
+
+/** Экспоненциальная задержка переподключения: 0.5, 1, 2, 4, 8, 8… секунд. */
+fun reconnectDelayMs(attempt: Int): Long {
+    val exponent = (attempt - 1).coerceIn(0, 4)
+    return minOf(MAX_RECONNECT_DELAY_MS, BASE_RECONNECT_DELAY_MS shl exponent)
+}
+
+/** Битрeйт по разнице счётчика байт: байты * 8 / мс = кбит/с. */
+fun computeBitrateKbps(
+    previousBytes: Long?,
+    previousTimeMs: Long?,
+    bytes: Long?,
+    timeMs: Long
+): Int? {
+    if (previousBytes == null || previousTimeMs == null || bytes == null) return null
+    val deltaBytes = bytes - previousBytes
+    val deltaMs = timeMs - previousTimeMs
+    if (deltaBytes < 0 || deltaMs <= 0) return null
+    return (deltaBytes * 8.0 / deltaMs).roundToInt()
+}
+
+data class StreamStats(
+    val fps: Int? = null,
+    val bitrateKbps: Int? = null,
+    val pingMs: Int? = null,
+    val videoWidth: Int? = null,
+    val videoHeight: Int? = null
+)
+
+/** Накапливает дельту `bytesReceived` между тиками статистики WebRTC. */
+class StreamStatsTracker {
+    private var lastBytes: Long? = null
+    private var lastTimeMs: Long? = null
+
+    fun reset() {
+        lastBytes = null
+        lastTimeMs = null
+    }
+
+    fun onSample(
+        bytesReceived: Long?,
+        framesPerSecond: Double?,
+        roundTripTimeMs: Double?,
+        jitterMs: Double?,
+        timeMs: Long,
+        frameWidth: Int? = null,
+        frameHeight: Int? = null
+    ): StreamStats {
+        val bitrate = computeBitrateKbps(lastBytes, lastTimeMs, bytesReceived, timeMs)
+        if (bytesReceived != null) {
+            lastBytes = bytesReceived
+            lastTimeMs = timeMs
+        }
+        val fps = framesPerSecond?.takeIf { it.isFinite() && it >= 0.0 }?.roundToInt()
+        val ping = (roundTripTimeMs ?: jitterMs)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.roundToInt()
+        return StreamStats(
+            fps = fps,
+            bitrateKbps = bitrate,
+            pingMs = ping,
+            videoWidth = frameWidth?.takeIf { it > 0 },
+            videoHeight = frameHeight?.takeIf { it > 0 }
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Удалённое управление: нормализация координат, letterbox и JSON-команды
+// ---------------------------------------------------------------------------
+
+data class NormalizedPoint(val x: Float, val y: Float)
+
+data class ViewPoint(val x: Float, val y: Float)
+
+data class FitRect(val left: Float, val top: Float, val width: Float, val height: Float)
+
+/**
+ * Прямоугольник, который занимает видео при масштабировании «вписать»
+ * (RendererCommon.ScalingType.SCALE_ASPECT_FIT) внутри View. Пока реальный
+ * размер кадра неизвестен (статистика ещё не пришла), видео считается
+ * растянутым на весь View — тогда координаты просто нормируются по View.
+ */
+fun aspectFitRect(viewWidth: Float, viewHeight: Float, videoWidth: Int?, videoHeight: Int?): FitRect {
+    if (viewWidth <= 0f || viewHeight <= 0f) return FitRect(0f, 0f, 0f, 0f)
+    if (videoWidth == null || videoHeight == null || videoWidth <= 0 || videoHeight <= 0) {
+        return FitRect(0f, 0f, viewWidth, viewHeight)
+    }
+    val contentAspect = videoWidth.toFloat() / videoHeight.toFloat()
+    val viewAspect = viewWidth / viewHeight
+    return if (viewAspect > contentAspect) {
+        val width = viewHeight * contentAspect
+        FitRect((viewWidth - width) / 2f, 0f, width, viewHeight)
+    } else {
+        val height = viewWidth / contentAspect
+        FitRect(0f, (viewHeight - height) / 2f, viewWidth, height)
+    }
+}
+
+/**
+ * Касание внутри View → нормализованные координаты кадра (0..1).
+ * Возвращает null для полей letterbox и вырожденного View, чтобы случайное
+ * касание чёрной полосы не превращалось в клик по краю рабочего стола.
+ */
+fun mapTouchToNormalized(
+    touchX: Float,
+    touchY: Float,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?
+): NormalizedPoint? {
+    if (viewWidth <= 0f || viewHeight <= 0f) return null
+    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (rect.width <= 0f || rect.height <= 0f) return null
+    val nx = (touchX - rect.left) / rect.width
+    val ny = (touchY - rect.top) / rect.height
+    if (!nx.isFinite() || !ny.isFinite()) return null
+    if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return null
+    return NormalizedPoint(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
+}
+
+/** Обратное преобразование для отрисовки локального курсора поверх видео. */
+fun mapNormalizedToView(
+    point: NormalizedPoint,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?
+): ViewPoint? {
+    if (viewWidth <= 0f || viewHeight <= 0f) return null
+    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (rect.width <= 0f || rect.height <= 0f) return null
+    val x = point.x.coerceIn(0f, 1f)
+    val y = point.y.coerceIn(0f, 1f)
+    return ViewPoint(rect.left + x * rect.width, rect.top + y * rect.height)
+}
+
+/** Округляет нормализованную координату до 4 знаков (точность ~0.2 px на 1920). */
+fun normalizedCoordinate(value: Float): Double {
+    val clamped = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+    return (clamped * 10000f).roundToInt() / 10000.0
+}
+
+/** `{"type":"mouse_move","x":...,"y":...}` */
+fun controlMouseMove(x: Float, y: Float): String = buildJsonObject {
+    put("type", "mouse_move")
+    put("x", normalizedCoordinate(x))
+    put("y", normalizedCoordinate(y))
+}.toString()
+
+/**
+ * `{"type":"mouse_button","button":"left|right|middle","action":"down|up|tap","x"?:...,"y"?:...}`
+ * Координаты необязательны: для `down`/`up` они обычно не нужны, для `tap`
+ * передаются, чтобы клик попал в точку касания.
+ */
+fun controlMouseButton(
+    button: String,
+    action: String,
+    x: Float? = null,
+    y: Float? = null
+): String = buildJsonObject {
+    put("type", "mouse_button")
+    put("button", button)
+    put("action", action)
+    if (x != null && y != null) {
+        put("x", normalizedCoordinate(x))
+        put("y", normalizedCoordinate(y))
+    }
+}.toString()
+
+/** `{"type":"mouse_wheel","delta":notches}` — положительное значение прокручивает вверх. */
+fun controlMouseWheel(delta: Float): String = buildJsonObject {
+    put("type", "mouse_wheel")
+    put("delta", ((delta.coerceIn(-60f, 60f) * 100f).roundToInt() / 100.0))
+}.toString()
+
+/** `{"type":"key","vk":<Windows virtual-key>,"action":"down|up|tap"}`. */
+fun controlKey(vk: Int, action: String = "tap"): String = buildJsonObject {
+    put("type", "key")
+    put("vk", vk)
+    put("action", action)
+}.toString()
+
+/** `{"type":"text","text":"..."}` — Unicode-ввод без привязки к раскладке. */
+fun controlText(text: String): String = buildJsonObject {
+    put("type", "text")
+    put("text", text)
+}.toString()
+
+// Windows virtual-key codes, используемые экранной клавиатурой.
+const val VK_BACK = 8
+const val VK_TAB = 9
+const val VK_RETURN = 13
+const val VK_SHIFT = 16
+const val VK_CONTROL = 17
+const val VK_ESCAPE = 27
+const val VK_LEFT = 37
+const val VK_UP = 38
+const val VK_RIGHT = 39
+const val VK_DOWN = 40
+const val VK_DELETE = 46
+
+/** Ограничение длины одного текстового сообщения (как на Host). */
+const val MAX_CONTROL_TEXT_UNITS = 512
+
+/**
+ * Разбивает ввод текстового поля на команды Host: новые символы — через
+ * `text` (Unicode, работает для любой раскладки), удаление — через Backspace,
+ * перевод строки — через VK_RETURN (чтобы Enter сработал как клавиша, а не
+ * как символ в поле). Возвращает список JSON-команд в порядке применения.
+ */
+fun textInputCommands(previous: String, next: String): List<String> {
+    if (previous == next) return emptyList()
+    var common = 0
+    val maxCommon = minOf(previous.length, next.length)
+    while (common < maxCommon && previous[common] == next[common]) common++
+    val removed = previous.length - common
+    val inserted = next.substring(common)
+    val commands = ArrayList<String>()
+    repeat(removed) { commands.add(controlKey(VK_BACK)) }
+    if (inserted.isNotEmpty()) {
+        val segments = inserted.split('\n')
+        segments.forEachIndexed { index, segment ->
+            if (index > 0) commands.add(controlKey(VK_RETURN))
+            if (segment.isNotEmpty()) {
+                var text = segment
+                // Суррогатные пары не разрываем при обрезке.
+                if (text.length > MAX_CONTROL_TEXT_UNITS) {
+                    var end = MAX_CONTROL_TEXT_UNITS
+                    if (end > 0 && Character.isHighSurrogate(text[end - 1])) end -= 1
+                    text = text.substring(0, end)
+                }
+                commands.add(controlText(text))
+            }
+        }
+    }
+    return commands
+}
+
+/** Накопление жеста прокрутки двумя пальцами в целые «щелчки» колеса. */
+class WheelAccumulator(private val stepPx: Float) {
+    private var accumulated = 0f
+
+    fun reset() {
+        accumulated = 0f
+    }
+
+    /** Возвращает целое число щелчков (положительное — вверх) и уменьшает остаток. */
+    fun add(deltaY: Float): Int {
+        if (!deltaY.isFinite() || stepPx <= 0f) return 0
+        // Палец вниз (deltaY > 0) — содержимое вниз — колесо вверх (delta > 0).
+        accumulated += deltaY
+        val notches = (accumulated / stepPx).toInt()
+        accumulated -= notches * stepPx
+        return notches
+    }
+}
+
+fun formatBitrate(kbps: Int): String = if (kbps >= 1000) {
+    String.format(Locale.US, "%.1f Мбит/с", kbps / 1000.0)
+} else {
+    "$kbps Кбит/с"
+}
+
+/** «60 FPS · 4.2 Мбит/с · 24 мс»; отсутствующие метрики опускаются. */
+fun formatStreamStats(stats: StreamStats): String? {
+    val parts = buildList {
+        stats.fps?.let { add("$it FPS") }
+        stats.bitrateKbps?.let { add(formatBitrate(it)) }
+        stats.pingMs?.let { add("$it мс") }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}

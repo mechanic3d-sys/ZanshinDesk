@@ -132,6 +132,7 @@ private fun App(vm: MainViewModel) {
     val auth by vm.authState.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
+    val controlReady by vm.controlReady.collectAsStateWithLifecycle()
     val pairing by vm.pairing.collectAsStateWithLifecycle()
     val deleteTarget by vm.deleteTarget.collectAsStateWithLifecycle()
     val authNotice by vm.authNotice.collectAsStateWithLifecycle()
@@ -158,7 +159,14 @@ private fun App(vm: MainViewModel) {
             label = "connection"
         ) { current ->
             if (current != null) {
-                ConnectionScreen(current, vm::disconnect)
+                ConnectionScreen(
+                    session = current,
+                    controlReady = controlReady,
+                    onClose = vm::disconnect,
+                    onAttachRenderer = vm::attachRenderer,
+                    onDetachRenderer = vm::detachRenderer,
+                    onSendControl = vm::sendControl
+                )
             } else {
                 Box(Modifier.fillMaxSize()) {
                     AnimatedContent(

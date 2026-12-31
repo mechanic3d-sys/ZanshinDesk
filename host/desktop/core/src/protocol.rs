@@ -159,6 +159,11 @@ pub fn api_url(server: &Url, path: &str) -> Result<Url, HostError> {
 
 /// WebSocket endpoint derived from the HTTP origin: https -> wss, http -> ws.
 pub fn ws_url(server: &Url) -> Result<Url, HostError> {
+    ws_url_for(server, "/api/v1/host/ws")
+}
+
+/// WebSocket URL for an arbitrary backend path (same origin as the HTTP API).
+pub fn ws_url_for(server: &Url, path: &str) -> Result<Url, HostError> {
     let mut url = server.clone();
     let scheme = match server.scheme() {
         "https" => "wss",
@@ -167,8 +172,15 @@ pub fn ws_url(server: &Url) -> Result<Url, HostError> {
     url.set_scheme(scheme).map_err(|_| {
         HostError::invalid("invalid_server", "Не удалось построить WebSocket-адрес.")
     })?;
-    url.set_path("/api/v1/host/ws");
+    url.set_path(path);
     Ok(url)
+}
+
+/// Dedicated signaling socket for remote desktop streaming. It is separate
+/// from the presence socket so a video session never delays heartbeats and
+/// vice versa.
+pub fn ws_stream_url(server: &Url) -> Result<Url, HostError> {
+    ws_url_for(server, "/api/v1/host/stream/ws")
 }
 
 /// Formats user input as `ABCD-EFGH`: strips separators, uppercases ASCII and

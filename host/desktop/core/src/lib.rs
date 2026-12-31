@@ -13,6 +13,7 @@ pub mod engine;
 pub mod error;
 pub mod protocol;
 pub mod storage;
+pub mod stream;
 
 pub use client::{Computer, HostApi, WsConnectError};
 pub use engine::{HostEngine, HostStatus};

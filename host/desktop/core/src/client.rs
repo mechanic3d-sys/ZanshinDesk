@@ -20,7 +20,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::error::HostError;
-use crate::protocol::{api_url, client_ping_message, register_body, ws_url};
+use crate::protocol::{api_url, client_ping_message, register_body, ws_stream_url, ws_url};
 
 pub const USER_AGENT: &str = concat!("ZanshinDesk-Host/", env!("CARGO_PKG_VERSION"));
 const MAX_ERROR_BODY: usize = 8 * 1024;
@@ -366,7 +366,22 @@ impl HostApi {
 
     /// Opens the authenticated presence WebSocket (`GET /api/v1/host/ws`).
     pub async fn connect_socket(&self, token: &str) -> Result<HostSocket, WsConnectError> {
-        let url = ws_url(&self.server).map_err(|_| WsConnectError::Network("bad_url".into()))?;
+        self.connect_socket_at(ws_url(&self.server), token).await
+    }
+
+    /// Opens the authenticated streaming signaling socket
+    /// (`GET /api/v1/host/stream/ws`). Uses the same host token as presence.
+    pub async fn connect_stream_socket(&self, token: &str) -> Result<HostSocket, WsConnectError> {
+        self.connect_socket_at(ws_stream_url(&self.server), token)
+            .await
+    }
+
+    async fn connect_socket_at(
+        &self,
+        url: Result<Url, HostError>,
+        token: &str,
+    ) -> Result<HostSocket, WsConnectError> {
+        let url = url.map_err(|_| WsConnectError::Network("bad_url".into()))?;
         let mut request = url
             .as_str()
             .into_client_request()

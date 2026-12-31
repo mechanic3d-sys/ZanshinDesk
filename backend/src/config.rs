@@ -41,7 +41,39 @@ pub struct Config {
     pub email_code_cooldown: Duration,
     pub email_code_max_attempts: i64,
     pub email_codes_per_email: usize,
+
+    /// ICE servers handed to both WebRTC peers through the signaling channel.
+    /// Media never passes through the backend; only STUN/TURN coordinates do.
+    pub stream: StreamConfig,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConfig {
+    pub stun_urls: Vec<String>,
+    pub turn_urls: Vec<String>,
+    pub turn_username: Option<String>,
+    pub turn_credential: Option<String>,
+}
+
+impl StreamConfig {
+    /// JSON shape used in signaling messages (`session_created` / `viewer_joined`).
+    pub fn ice_servers_json(&self) -> serde_json::Value {
+        let mut servers = Vec::new();
+        if !self.stun_urls.is_empty() {
+            servers.push(serde_json::json!({ "urls": self.stun_urls }));
+        }
+        if !self.turn_urls.is_empty() {
+            servers.push(serde_json::json!({
+                "urls": self.turn_urls,
+                "username": self.turn_username.clone().unwrap_or_default(),
+                "credential": self.turn_credential.clone().unwrap_or_default(),
+            }));
+        }
+        serde_json::Value::Array(servers)
+    }
+}
+
+pub const DEFAULT_STUN_URLS: &str = "stun:stun.l.google.com:19302";
 
 #[derive(Debug, Clone)]
 pub struct OAuthClientConfig {
@@ -169,6 +201,7 @@ impl Config {
         let yandex = parse_yandex(&lookup)?;
         let github = parse_github(&lookup)?;
         let smtp = parse_smtp(&lookup)?;
+        let stream = parse_stream(&lookup)?;
 
         let auth_app_redirect_uri =
             optional("AUTH_APP_REDIRECT_URI", DEFAULT_AUTH_APP_REDIRECT_URI);
@@ -252,8 +285,91 @@ impl Config {
             email_code_cooldown: Duration::from_secs(email_code_cooldown_secs),
             email_code_max_attempts: email_code_max_attempts as i64,
             email_codes_per_email,
+            stream,
         })
     }
+}
+
+fn parse_stream<F>(lookup: &F) -> Result<StreamConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let urls = |key: &str| -> Vec<String> {
+        lookup(key)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let non_empty = |key: &str| -> Option<String> {
+        lookup(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+
+    let stun_urls = if non_empty("STUN_URLS").is_some() {
+        urls("STUN_URLS")
+    } else {
+        vec![DEFAULT_STUN_URLS.to_string()]
+    };
+    for url in &stun_urls {
+        if !url.starts_with("stun:") && !url.starts_with("stuns:") {
+            return Err(ConfigError(format!(
+                "STUN_URLS: адрес «{url}» должен начинаться с stun: или stuns:"
+            )));
+        }
+        if url.len() > 256 || url.chars().any(char::is_whitespace) {
+            return Err(ConfigError(format!(
+                "STUN_URLS: некорректный адрес «{url}»"
+            )));
+        }
+    }
+
+    let turn_urls = urls("TURN_URLS");
+    for url in &turn_urls {
+        if !url.starts_with("turn:") && !url.starts_with("turns:") {
+            return Err(ConfigError(format!(
+                "TURN_URLS: адрес «{url}» должен начинаться с turn: или turns:"
+            )));
+        }
+        if url.len() > 256 || url.chars().any(char::is_whitespace) {
+            return Err(ConfigError(format!(
+                "TURN_URLS: некорректный адрес «{url}»"
+            )));
+        }
+    }
+    let turn_username = non_empty("TURN_USERNAME");
+    let turn_credential = non_empty("TURN_CREDENTIAL");
+    if turn_urls.is_empty() && (turn_username.is_some() || turn_credential.is_some()) {
+        return Err(ConfigError(
+            "TURN_USERNAME и TURN_CREDENTIAL заданы без TURN_URLS".to_string(),
+        ));
+    }
+    if !turn_urls.is_empty() && (turn_username.is_none() || turn_credential.is_none()) {
+        return Err(ConfigError(
+            "Для TURN_URLS задайте также TURN_USERNAME и TURN_CREDENTIAL".to_string(),
+        ));
+    }
+    if turn_username
+        .as_ref()
+        .is_some_and(|value| value.len() > 256)
+        || turn_credential
+            .as_ref()
+            .is_some_and(|value| value.len() > 512)
+    {
+        return Err(ConfigError(
+            "TURN_USERNAME или TURN_CREDENTIAL слишком длинные".to_string(),
+        ));
+    }
+
+    Ok(StreamConfig {
+        stun_urls,
+        turn_urls,
+        turn_username,
+        turn_credential,
+    })
 }
 
 fn parse_yandex<F>(lookup: &F) -> Result<Option<YandexConfig>, ConfigError>
@@ -562,6 +678,48 @@ mod tests {
         assert!(config.yandex.is_none());
         assert!(config.github.is_none());
         assert!(config.smtp.is_none());
+        assert_eq!(config.stream.stun_urls, vec![DEFAULT_STUN_URLS.to_string()]);
+        assert!(config.stream.turn_urls.is_empty());
+        assert_eq!(
+            config.stream.ice_servers_json(),
+            serde_json::json!([{ "urls": ["stun:stun.l.google.com:19302"] }])
+        );
+    }
+
+    #[test]
+    fn stream_ice_servers_are_configurable_and_turn_requires_credentials() {
+        let mut env = valid_env();
+        env.insert(
+            "STUN_URLS".into(),
+            "stun:stun.example.test:3478, stun:stun2.example.test".into(),
+        );
+        env.insert(
+            "TURN_URLS".into(),
+            "turn:turn.example.test:3478?transport=udp".into(),
+        );
+        let error = Config::from_lookup(|key| env.get(key).cloned()).unwrap_err();
+        assert!(error.to_string().contains("TURN_USERNAME"));
+        env.insert("TURN_USERNAME".into(), "alice".into());
+        let error = Config::from_lookup(|key| env.get(key).cloned()).unwrap_err();
+        assert!(error.to_string().contains("TURN_CREDENTIAL"));
+        env.insert("TURN_CREDENTIAL".into(), "secret".into());
+        let config = Config::from_lookup(|key| env.get(key).cloned()).unwrap();
+        assert_eq!(config.stream.stun_urls.len(), 2);
+        let ice = config.stream.ice_servers_json();
+        assert_eq!(ice[0]["urls"][0], "stun:stun.example.test:3478");
+        assert_eq!(
+            ice[1]["urls"][0],
+            "turn:turn.example.test:3478?transport=udp"
+        );
+        assert_eq!(ice[1]["username"], "alice");
+        assert_eq!(ice[1]["credential"], "secret");
+
+        let mut bad = base_env();
+        bad.insert("STUN_URLS".into(), "https://not-stun.example.test".into());
+        assert!(Config::from_lookup(|key| bad.get(key).cloned()).is_err());
+        bad.insert("STUN_URLS".into(), "stun:ok.example.test".into());
+        bad.insert("TURN_USERNAME".into(), "orphan".into());
+        assert!(Config::from_lookup(|key| bad.get(key).cloned()).is_err());
     }
 
     #[test]

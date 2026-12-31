@@ -428,6 +428,12 @@ fn test_config(yandex_base: &str, github_base: &str) -> Config {
         email_code_cooldown: Duration::from_secs(60),
         email_code_max_attempts: 5,
         email_codes_per_email: 20,
+        stream: zanshin_backend::config::StreamConfig {
+            stun_urls: vec!["stun:stun.test:3478".to_string()],
+            turn_urls: Vec::new(),
+            turn_username: None,
+            turn_credential: None,
+        },
     }
 }
 

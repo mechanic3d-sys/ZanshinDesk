@@ -47,6 +47,7 @@ pub async fn delete_computer(
             // If a host socket is still connected, ask it to close; its cleanup
             // updates presence for the now-deleted computer (a no-op).
             state.hub.kick(computer_id).await;
+            state.stream_hub.kick_host(computer_id).await;
             state.hub.notify_owner(owner_id);
             Ok(StatusCode::NO_CONTENT)
         }

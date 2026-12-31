@@ -24,3 +24,6 @@ Thumbs.db
 # Windows Host
 host-windows/src-tauri/target/
 host-windows/src-tauri/gen/
+host/desktop/core/target/
+host/desktop/src-tauri/target/
+host/desktop/src-tauri/gen/

@@ -1,0 +1,406 @@
+//! Remote input injection for Windows.
+//!
+//! The Android viewer sends small JSON messages over the encrypted WebRTC
+//! `control` data channel of its own authorized session. The Host never
+//! accepts control from anywhere else. Coordinates are normalized (`0.0..=1.0`)
+//! against the captured primary display so the viewer can map touches to the
+//! aspect-fit video rectangle without knowing the desktop resolution.
+//!
+//! Protocol:
+//! - `{"type":"mouse_move","x":0.5,"y":0.25}`
+//! - `{"type":"mouse_button","button":"left"|"right"|"middle","action":"down"|"up"|"tap","x":...,"y":...}`
+//!   (`x`/`y` are optional and move the cursor before the button event)
+//! - `{"type":"mouse_wheel","delta":1.0}` (notches, positive scrolls up)
+//! - `{"type":"key","vk":13,"action":"down"|"up"|"tap"}` (Windows virtual-key code)
+//! - `{"type":"text","text":"Привет"}` (Unicode text input)
+//! - `{"type":"ping","t":123}` (liveness probe, no input is injected)
+
+use serde_json::Value;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    VIRTUAL_KEY,
+};
+
+const MAX_TEXT_UNITS: usize = 512;
+const MAX_WHEEL_NOTCHES: f64 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonAction {
+    Down,
+    Up,
+    Tap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Validated control event, decoupled from `SendInput` so parsing can be
+/// unit-tested without injecting real input into the developer's desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlEvent {
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseButton {
+        button: MouseButton,
+        action: ButtonAction,
+        point: Option<(i32, i32)>,
+    },
+    Wheel {
+        /// Windows `mouseData` units (120 per notch, positive = up).
+        delta: i32,
+    },
+    Key {
+        vk: u16,
+        action: ButtonAction,
+    },
+    Text {
+        utf16: Vec<u16>,
+    },
+    Ping,
+}
+
+/// Parses one control message into an event; `None` means unsupported or
+/// malformed message and nothing should be injected.
+pub fn parse_control_event(value: &Value) -> Option<ControlEvent> {
+    let kind = value.get("type")?.as_str()?;
+    match kind {
+        "mouse_move" => {
+            let (x, y) = normalized_point(value)?;
+            Some(ControlEvent::MouseMove { x, y })
+        }
+        "mouse_button" => {
+            let button = parse_button(value.get("button")?.as_str()?)?;
+            let action = value
+                .get("action")
+                .and_then(Value::as_str)
+                .and_then(parse_action)
+                .unwrap_or(ButtonAction::Tap);
+            Some(ControlEvent::MouseButton {
+                button,
+                action,
+                point: normalized_point(value),
+            })
+        }
+        "mouse_wheel" => {
+            let notches = value
+                .get("delta")
+                .and_then(Value::as_f64)
+                .filter(|delta| delta.is_finite())
+                .unwrap_or(0.0);
+            Some(ControlEvent::Wheel {
+                delta: wheel_delta(notches),
+            })
+        }
+        "key" => {
+            let vk = value.get("vk")?.as_u64()?;
+            if !(1..=254).contains(&vk) {
+                return None;
+            }
+            let action = value
+                .get("action")
+                .and_then(Value::as_str)
+                .and_then(parse_action)
+                .unwrap_or(ButtonAction::Tap);
+            Some(ControlEvent::Key {
+                vk: vk as u16,
+                action,
+            })
+        }
+        "text" => {
+            let text = value.get("text")?.as_str()?;
+            let utf16 = text.encode_utf16().take(MAX_TEXT_UNITS).collect();
+            Some(ControlEvent::Text { utf16 })
+        }
+        "ping" => Some(ControlEvent::Ping),
+        _ => None,
+    }
+}
+
+/// Handles one JSON control message. Returns `true` when the message was
+/// recognized (and, except for `ping`, injected).
+pub fn handle_control_message(value: &Value) -> bool {
+    match parse_control_event(value) {
+        Some(event) => {
+            execute_event(event);
+            true
+        }
+        None => false,
+    }
+}
+
+fn execute_event(event: ControlEvent) {
+    match event {
+        ControlEvent::MouseMove { x, y } => {
+            send_mouse_absolute(MOUSEEVENTF_MOVE, x, y);
+        }
+        ControlEvent::MouseButton {
+            button,
+            action,
+            point,
+        } => {
+            if let Some((x, y)) = point {
+                send_mouse_absolute(MOUSEEVENTF_MOVE, x, y);
+            }
+            let (down, up) = match button {
+                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            };
+            match action {
+                ButtonAction::Down => {
+                    send_mouse(&[mouse_input(down, 0, 0, 0)]);
+                }
+                ButtonAction::Up => {
+                    send_mouse(&[mouse_input(up, 0, 0, 0)]);
+                }
+                ButtonAction::Tap => {
+                    send_mouse(&[mouse_input(down, 0, 0, 0), mouse_input(up, 0, 0, 0)]);
+                }
+            }
+        }
+        ControlEvent::Wheel { delta } => {
+            if delta != 0 {
+                send_mouse(&[mouse_input(MOUSEEVENTF_WHEEL, 0, 0, delta as u32)]);
+            }
+        }
+        ControlEvent::Key { vk, action } => match action {
+            ButtonAction::Down => {
+                send_key(vk, false);
+            }
+            ButtonAction::Up => {
+                send_key(vk, true);
+            }
+            ButtonAction::Tap => {
+                send_key(vk, false);
+                send_key(vk, true);
+            }
+        },
+        ControlEvent::Text { utf16 } => {
+            let mut events = Vec::with_capacity(utf16.len() * 2);
+            for unit in utf16 {
+                events.push(unicode_input(unit, false));
+                events.push(unicode_input(unit, true));
+            }
+            send_inputs(&events);
+        }
+        ControlEvent::Ping => {}
+    }
+}
+
+fn parse_button(raw: &str) -> Option<MouseButton> {
+    match raw {
+        "left" => Some(MouseButton::Left),
+        "right" => Some(MouseButton::Right),
+        "middle" => Some(MouseButton::Middle),
+        _ => None,
+    }
+}
+
+fn parse_action(raw: &str) -> Option<ButtonAction> {
+    match raw {
+        "down" => Some(ButtonAction::Down),
+        "up" => Some(ButtonAction::Up),
+        "tap" => Some(ButtonAction::Tap),
+        _ => None,
+    }
+}
+
+/// Normalized coordinate (`0.0..=1.0`) → Windows absolute mouse coordinate
+/// (`0..=65535`) over the primary monitor, which is what Desktop Duplication
+/// captures.
+pub fn absolute_coord(normalized: f64) -> i32 {
+    let clamped = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (clamped * 65535.0).round() as i32
+}
+
+/// Converts wheel notches to Windows `mouseData` units (120 per notch).
+pub fn wheel_delta(notches: f64) -> i32 {
+    if !notches.is_finite() {
+        return 0;
+    }
+    (notches.clamp(-MAX_WHEEL_NOTCHES, MAX_WHEEL_NOTCHES) * 120.0).round() as i32
+}
+
+fn normalized_point(value: &Value) -> Option<(i32, i32)> {
+    let x = value.get("x")?.as_f64()?;
+    let y = value.get("y")?.as_f64()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((absolute_coord(x), absolute_coord(y)))
+}
+
+fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_mouse_absolute(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32) {
+    send_mouse(&[mouse_input(flags | MOUSEEVENTF_ABSOLUTE, dx, dy, 0)]);
+}
+
+fn send_mouse(events: &[INPUT]) {
+    send_inputs(events);
+}
+
+fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_key(vk: u16, up: bool) {
+    let flags = if up {
+        KEYEVENTF_KEYUP
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    send_inputs(&[key_input(vk, 0, flags)]);
+}
+
+fn unicode_input(unit: u16, up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    key_input(0, unit, flags)
+}
+
+fn send_inputs(events: &[INPUT]) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == events.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn absolute_coordinates_cover_the_primary_display() {
+        assert_eq!(absolute_coord(-1.0), 0);
+        assert_eq!(absolute_coord(0.0), 0);
+        assert_eq!(absolute_coord(0.5), 32768);
+        assert_eq!(absolute_coord(1.0), 65535);
+        assert_eq!(absolute_coord(2.5), 65535);
+        assert_eq!(absolute_coord(f64::NAN), 0);
+    }
+
+    #[test]
+    fn wheel_notches_map_to_windows_delta() {
+        assert_eq!(wheel_delta(1.0), 120);
+        assert_eq!(wheel_delta(-1.0), -120);
+        assert_eq!(wheel_delta(0.5), 60);
+        assert_eq!(wheel_delta(1000.0), 7200);
+        assert_eq!(wheel_delta(f64::NAN), 0);
+    }
+
+    #[test]
+    fn parses_mouse_and_keyboard_events() {
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_move", "x": 0.25, "y": 0.5})),
+            Some(ControlEvent::MouseMove {
+                x: absolute_coord(0.25),
+                y: absolute_coord(0.5)
+            })
+        );
+        assert_eq!(
+            parse_control_event(&json!({
+                "type": "mouse_button", "button": "right", "action": "up", "x": 1.0, "y": 0.0
+            })),
+            Some(ControlEvent::MouseButton {
+                button: MouseButton::Right,
+                action: ButtonAction::Up,
+                point: Some((65535, 0)),
+            })
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_button", "button": "left"})),
+            Some(ControlEvent::MouseButton {
+                button: MouseButton::Left,
+                action: ButtonAction::Tap,
+                point: None,
+            })
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_wheel", "delta": -2})),
+            Some(ControlEvent::Wheel { delta: -240 })
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "key", "vk": 13, "action": "tap"})),
+            Some(ControlEvent::Key {
+                vk: 13,
+                action: ButtonAction::Tap
+            })
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "text", "text": "AЯ"})),
+            Some(ControlEvent::Text {
+                utf16: vec![0x41, 0x042F]
+            })
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "ping", "t": 1})),
+            Some(ControlEvent::Ping)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_and_unknown_messages_without_injecting() {
+        assert_eq!(parse_control_event(&json!({"type": "rm -rf"})), None);
+        assert_eq!(parse_control_event(&json!({})), None);
+        assert_eq!(parse_control_event(&json!({"type": "key", "vk": 0})), None);
+        assert_eq!(
+            parse_control_event(&json!({"type": "key", "vk": 300})),
+            None
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_button", "button": "side"})),
+            None
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_move", "x": "left", "y": 0.5})),
+            None
+        );
+        assert_eq!(parse_control_event(&json!({"type": "text"})), None);
+        // `ping` is recognized and injects nothing.
+        assert!(handle_control_message(&json!({"type": "ping", "t": 1})));
+        assert!(!handle_control_message(&json!({"type": "unknown"})));
+    }
+}

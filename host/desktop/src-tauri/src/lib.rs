@@ -1,15 +1,18 @@
 //! Tauri shell for the ZanshinDesk Windows Host.
 //!
-//! All protocol, storage and presence logic lives in `zanshin-host-core`; this
-//! crate only exposes three commands to the WebView (`get_status`, `pair`,
-//! `unpair`), forwards status changes as `host-status` events and performs a
-//! graceful `/api/v1/host/disconnect` when the window is closed.
+//! All protocol, storage, streaming and presence logic lives in
+//! `zanshin-host-core`; this crate only exposes a handful of commands to the
+//! WebView (`get_status`, `pair`, `unpair`, `get_stream_status`,
+//! `set_stream_paused`), forwards status changes as `host-status` /
+//! `stream-status` events and performs a graceful `/api/v1/host/disconnect`
+//! when the window is closed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager, State, WindowEvent};
 use zanshin_host_core::storage::WindowsCredentialStore;
+use zanshin_host_core::stream::StreamStatus;
 use zanshin_host_core::{HostEngine, HostStatus, SessionStore};
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -21,6 +24,20 @@ struct AppState {
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> HostStatus {
     state.engine.status()
+}
+
+/// Latest streaming state: signaling, encoder selection, active viewer and
+/// live stream statistics. Contains no secrets.
+#[tauri::command]
+fn get_stream_status(state: State<'_, AppState>) -> StreamStatus {
+    state.engine.stream_status()
+}
+
+/// Pauses or resumes outgoing video without closing the viewer session.
+/// Useful to save GPU/bandwidth while sharing the screen or on battery.
+#[tauri::command]
+fn set_stream_paused(state: State<'_, AppState>, paused: bool) {
+    state.engine.set_stream_paused(paused);
 }
 
 /// Redeems a one-time pairing code, stores the session in Windows Credential
@@ -84,6 +101,18 @@ pub fn run() {
                 }
             });
 
+            let mut stream_rx = engine.subscribe_stream();
+            let stream_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let status = stream_rx.borrow_and_update().clone();
+                    let _ = stream_app.emit("stream-status", &status);
+                    if stream_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+
             app.manage(AppState { engine });
             Ok(())
         })
@@ -107,7 +136,13 @@ pub fn run() {
                 });
             }
         })
-        .invoke_handler(tauri::generate_handler![get_status, pair, unpair])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            pair,
+            unpair,
+            get_stream_status,
+            set_stream_paused
+        ])
         .run(tauri::generate_context!())
         .expect("error while running ZanshinDesk Host");
 }

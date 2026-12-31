@@ -1,9 +1,36 @@
-# ZanshinDesk Backend 0.7.1
+# ZanshinDesk Backend 0.8.0
 
 Rust/Axum/PostgreSQL backend ZanshinDesk: единый аккаунт, вход через Яндекс ID, GitHub,
-одноразовый код на email и совместимый Google Sign-In, привязка компьютеров и статус
-Online/Offline. Полное описание архитектуры, API, настроек провайдеров и ограничений —
+одноразовый код на email и совместимый Google Sign-In, привязка компьютеров, статус
+Online/Offline и **сигнализация WebRTC для удалённого рабочего стола** (0.8.0).
+Полное описание архитектуры, API, настроек провайдеров и ограничений —
 в [корневом README](../README.md).
+
+## Сигнализация трансляции экрана (0.8.0)
+
+Видео и ввод идут напрямую между Android и Windows Host через WebRTC (DTLS-SRTP;
+P2P через STUN, при необходимости — через TURN). Backend **не видит и не хранит
+видеокадры**: он только пересылает небольшие JSON-кадры SDP/ICE/состояния по двум
+отдельным WebSocket-сокетам, чтобы не нагружать присутствие и список устройств.
+
+| Socket | Аутентификация | Назначение |
+|---|---|---|
+| `GET /api/v1/host/stream/ws` | Host Bearer token | Host: `ready`, `viewer_joined`, `signal` (offer/ice), `peer_left` |
+| `GET /api/v1/computers/{id}/stream/ws` | User access token, только владелец | Android: `session_created`, `answer`, `ice`, `stream_state`, `error`, `peer_left` |
+
+- Один зритель на компьютер; при занятости — `{"type":"error","code":"busy"}`
+  и закрытие `4009`, если Host не в сети — `4004`.
+- Комнаты живут в памяти процесса (один экземпляр backend). Перезапуск backend
+  рвёт сессии; клиенты автоматически переподключаются.
+- Лимит сигнального кадра — 64 КБ. `stream_state`, `answer`, `ice`, `error`
+  от Host проверяются по белому списку типов.
+- При отвязке/замене Host-сокета зритель получает `peer_left` и код `4002`.
+
+Настройка ICE-серверов (STUN/TURN) — переменные окружения `STUN_URLS`,
+`TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` (см. `.env.example`). Без TURN
+соединение работает в большинстве домашних сетей через STUN; для строгих NAT
+нужен собственный TURN (например, coturn). Учётные данные TURN хранятся только
+на backend и передаются участникам в `ready`/`session_created`.
 
 ## Быстрый старт
 
@@ -58,8 +85,9 @@ cargo test --locked           # нужен DATABASE_URL с правом CREATEDB
 
 Тесты не требуют интернета и реальных credentials: Яндекс и GitHub подменяются локальными
 HTTP mock-серверами, SMTP — локальным TCP mock-сервером или in-memory `EmailSender`.
-Наборы: `tests/api.rs` (6), `tests/google_verifier.rs` (3), `tests/email_smtp.rs` (4),
-`tests/multi_provider.rs` (12) и 30 unit-тестов в `src/` — всего 55 тестов.
+В 0.8.0 добавлены тесты потоковой сигнализации (WebSocket-хендшейк, `busy`,
+`host_offline`, пересылка `offer`/`answer`/`ice`, `peer_left`, проверка владельца) и
+разбор `STUN_URLS`/`TURN_URLS` в `config.rs`; всего 66 тестов.
 
 ## Docker
 

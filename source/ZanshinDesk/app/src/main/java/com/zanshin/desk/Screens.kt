@@ -554,44 +554,5 @@ private fun providerWarning(state: ProvidersState, provider: String): String? {
     }
 }
 
-@Composable
-fun ConnectionScreen(session: Session, onClose: () -> Unit) {
-    BackHandler(onBack = onClose)
-    val state = session.state
-    Column(
-        Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
-        Arrangement.spacedBy(20.dp, Alignment.CenterVertically), Alignment.CenterHorizontally
-    ) {
-        val wave by rememberInfiniteTransition(label = "rings").animateFloat(
-            0f, 1f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "wave"
-        )
-        Canvas(Modifier.size(200.dp)) {
-            val r = size.minDimension / 2
-            val color = if (state is ConnectionState.Failed) Muted else Accent
-            if (state is ConnectionState.Connecting) repeat(3) {
-                val p = (wave + it / 3f) % 1f
-                drawCircle(color.copy(alpha = 1f - p), r * (.3f + .7f * p), style = Stroke(2.dp.toPx()))
-            }
-            drawCircle(color.copy(alpha = .35f), r * .3f)
-        }
-        Text(session.computer.name, color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.Bold)
-        Text(
-            when (state) {
-                ConnectionState.Connecting -> "Подключение…"
-                is ConnectionState.Connected -> "Подключено"
-                is ConnectionState.Failed -> state.reason
-            }, color = Muted, textAlign = TextAlign.Center
-        )
-        GlassCard(Modifier.fillMaxWidth()) {
-            val quality = (state as? ConnectionState.Connected)?.let { "${it.pingMs} мс, ${it.fps} FPS" } ?: "нет данных"
-            Text("Качество соединения: $quality", Modifier.padding(20.dp), Color.White)
-        }
-        GlassButton(
-            when (state) {
-                ConnectionState.Connecting -> "Отменить"
-                is ConnectionState.Connected -> "Отключиться"
-                is ConnectionState.Failed -> "Назад к устройствам"
-            }, onClose
-        )
-    }
-}
+// Экран удалённого рабочего стола (ConnectionScreen) вынесен в RemoteUi.kt:
+// полноэкранное WebRTC-видео, Liquid Glass оверлеи и удалённое управление.

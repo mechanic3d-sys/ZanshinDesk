@@ -14,6 +14,7 @@ pub mod oauth;
 pub mod oauth_routes;
 pub mod rate_limit;
 pub mod security;
+pub mod streaming;
 pub mod validation;
 
 use std::net::SocketAddr;
@@ -38,6 +39,7 @@ use crate::google::GoogleTokenVerifier;
 use crate::hub::HostHub;
 use crate::oauth::{GithubOAuthProvider, YandexOAuthProvider};
 use crate::rate_limit::RateLimiter;
+use crate::streaming::StreamHub;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -45,6 +47,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub verifier: Arc<dyn GoogleTokenVerifier>,
     pub hub: Arc<HostHub>,
+    pub stream_hub: StreamHub,
     pub rate_limiter: Arc<RateLimiter>,
     pub yandex_oauth: YandexOAuthProvider,
     pub github_oauth: GithubOAuthProvider,
@@ -73,6 +76,7 @@ impl AppState {
             config: Arc::new(config),
             verifier,
             hub: Arc::new(HostHub::new()),
+            stream_hub: StreamHub::new(),
             rate_limiter: Arc::new(RateLimiter::new()),
             yandex_oauth,
             github_oauth,
@@ -107,6 +111,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/computers/{id}", delete(devices::delete_computer))
         .route("/api/v1/pairing-codes", post(devices::create_pairing_code))
         .route("/api/v1/devices/ws", get(devices::devices_ws))
+        .route(
+            "/api/v1/computers/{id}/stream/ws",
+            get(streaming::computer_stream_ws),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_user,
@@ -120,6 +128,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/host/heartbeat", post(hosts::host_heartbeat))
         .route("/api/v1/host/disconnect", post(hosts::host_disconnect))
         .route("/api/v1/host/ws", get(hosts::host_ws))
+        .route("/api/v1/host/stream/ws", get(streaming::host_stream_ws))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             hosts::require_host,

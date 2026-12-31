@@ -136,6 +136,7 @@ pub async fn host_unlink(
         db::delete_computer(&state.pool, host.owner_id, host.computer_id).await?
     {
         state.hub.kick(host.computer_id).await;
+        state.stream_hub.kick_host(host.computer_id).await;
         state.hub.notify_owner(owner_id);
     }
     Ok(StatusCode::NO_CONTENT)
@@ -174,6 +175,7 @@ pub async fn host_heartbeat(
 /// current connection and rolls the database back to offline.
 async fn disconnect_host(state: &AppState, host: &HostPrincipal) -> Result<(), AppError> {
     let had_socket = state.hub.kick(host.computer_id).await;
+    state.stream_hub.kick_host(host.computer_id).await;
     if let Some(owner_id) = db::host_mark_offline(&state.pool, host.computer_id).await? {
         state.hub.notify_owner(owner_id);
     } else if had_socket {

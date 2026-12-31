@@ -9,7 +9,8 @@
 //! and forget the local session when the backend rejects the host token (the
 //! computer was unlinked from the account).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +28,7 @@ use crate::protocol::{
     ServerEvent, PRODUCTION_SERVER_URL,
 };
 use crate::storage::{SessionStore, StoredHostSession};
+use crate::stream::{self, StreamHandle, StreamStatus};
 
 /// How often the Host re-reads `/api/v1/host/me` while the socket is live so
 /// changes made from the Android app (device renamed, phone swapped after
@@ -163,11 +165,44 @@ enum EngineCommand {
     },
 }
 
+/// Shared streaming state between the presence supervisor/session tasks and
+/// the `HostEngine` handle. The stream manager runs only while a paired
+/// session task is alive; `handle` holds its abort-on-drop guard.
+#[derive(Clone)]
+struct StreamShared {
+    status_tx: watch::Sender<StreamStatus>,
+    handle: Arc<Mutex<Option<StreamHandle>>>,
+    paused: Arc<AtomicBool>,
+}
+
+impl StreamShared {
+    fn stop(&self) {
+        // Dropping the handle aborts the stream manager task, which in turn
+        // stops the capture/encode thread.
+        let _ = self.handle.lock().map(|mut slot| slot.take());
+        self.status_tx.send_replace(StreamStatus::Idle);
+    }
+}
+
+/// Stops the stream manager whenever the presence session task ends for any
+/// reason (token rejected, unpair, shutdown or panic).
+struct StreamGuard {
+    stream: StreamShared,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.stream.stop();
+    }
+}
+
 /// Cloneable handle used by the Tauri commands.
 #[derive(Clone)]
 pub struct HostEngine {
     status: watch::Receiver<HostStatus>,
     commands: mpsc::Sender<EngineCommand>,
+    stream_status: watch::Receiver<StreamStatus>,
+    stream: StreamShared,
 }
 
 impl HostEngine {
@@ -181,11 +216,25 @@ impl HostEngine {
     /// shell passes the build-configured URL; tests pass their mock server.
     pub fn spawn_with_server(store: Arc<dyn SessionStore>, server: String) -> Self {
         let (status_tx, status_rx) = watch::channel(HostStatus::unpaired());
+        let (stream_tx, stream_rx) = watch::channel(StreamStatus::Idle);
+        let stream = StreamShared {
+            status_tx: stream_tx,
+            handle: Arc::new(Mutex::new(None)),
+            paused: Arc::new(AtomicBool::new(false)),
+        };
         let (command_tx, command_rx) = mpsc::channel(8);
-        tokio::spawn(supervise(store, server, status_tx, command_rx));
+        tokio::spawn(supervise(
+            store,
+            server,
+            status_tx,
+            command_rx,
+            stream.clone(),
+        ));
         Self {
             status: status_rx,
             commands: command_tx,
+            stream_status: stream_rx,
+            stream,
         }
     }
 
@@ -195,6 +244,28 @@ impl HostEngine {
 
     pub fn subscribe(&self) -> watch::Receiver<HostStatus> {
         self.status.clone()
+    }
+
+    /// Latest streaming state (signaling, encoder, connected viewer, stats).
+    pub fn stream_status(&self) -> StreamStatus {
+        self.stream_status.borrow().clone()
+    }
+
+    /// Subscribe to streaming state changes; used by the Tauri event pump.
+    pub fn subscribe_stream(&self) -> watch::Receiver<StreamStatus> {
+        self.stream_status.clone()
+    }
+
+    /// Pauses or resumes outgoing video without closing the viewer session.
+    /// Remote input stays available while paused so the host can be unpaused
+    /// from... the Host UI; the viewer simply sees a paused status.
+    pub fn set_stream_paused(&self, paused: bool) {
+        self.stream.paused.store(paused, Ordering::SeqCst);
+        if let Ok(guard) = self.stream.handle.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.set_paused(paused);
+            }
+        }
     }
 
     /// Pairs this computer with a one-time code from the Android app. The
@@ -268,6 +339,7 @@ fn spawn_session(
     store: Arc<dyn SessionStore>,
     status_tx: watch::Sender<HostStatus>,
     exit_tx: mpsc::UnboundedSender<u64>,
+    stream: StreamShared,
 ) -> ActiveSession {
     let guard = SessionExitGuard {
         generation,
@@ -276,7 +348,7 @@ fn spawn_session(
     let task_session = session.clone();
     let handle = tokio::spawn(async move {
         let _guard = guard;
-        run_session(task_session, store, status_tx).await;
+        run_session(task_session, store, status_tx, stream).await;
     });
     ActiveSession {
         generation,
@@ -294,6 +366,7 @@ async fn supervise(
     configured_server: String,
     status_tx: watch::Sender<HostStatus>,
     mut command_rx: mpsc::Receiver<EngineCommand>,
+    stream: StreamShared,
 ) {
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<u64>();
     let mut generation: u64 = 0;
@@ -308,6 +381,7 @@ async fn supervise(
                 store.clone(),
                 status_tx.clone(),
                 exit_tx.clone(),
+                stream.clone(),
             ));
         }
         Ok(None) => {
@@ -354,6 +428,7 @@ async fn supervise(
                                     store.clone(),
                                     status_tx.clone(),
                                     exit_tx.clone(),
+                                    stream.clone(),
                                 ));
                                 let _ = reply.send(Ok(()));
                             }
@@ -430,6 +505,7 @@ async fn supervise(
                                 store.clone(),
                                 status_tx.clone(),
                                 exit_tx.clone(),
+                                stream.clone(),
                             ));
                         }
                     }
@@ -500,6 +576,7 @@ async fn run_session(
     mut session: StoredHostSession,
     store: Arc<dyn SessionStore>,
     status_tx: watch::Sender<HostStatus>,
+    stream: StreamShared,
 ) {
     let Ok(server) = normalize_server(&session.server) else {
         let _ = store.clear();
@@ -508,6 +585,25 @@ async fn run_session(
         });
         return;
     };
+    // The stream manager lives exactly as long as this presence session: it
+    // keeps its own authenticated signaling socket and reconnects with
+    // backoff, while the guard guarantees capture stops on unlink/unpair/exit.
+    let _stream_guard = StreamGuard {
+        stream: stream.clone(),
+    };
+    {
+        let initial_paused = stream.paused.load(Ordering::SeqCst);
+        let handle = stream::spawn_manager(
+            server.clone(),
+            session.host_token.clone(),
+            stream.status_tx.clone(),
+            stream.paused.clone(),
+            initial_paused,
+        );
+        if let Ok(mut slot) = stream.handle.lock() {
+            *slot = Some(handle);
+        }
+    }
     let Ok(api) = HostApi::new(server) else {
         status_tx.send_replace(HostStatus::StorageError {
             message: "Не удалось инициализировать сетевой клиент.".to_string(),

@@ -20,7 +20,7 @@
         <span class="brand-mark" aria-hidden="true">Z</span>
         <span class="brand-name">ZanshinDesk</span>
       </div>
-      <span class="chip">Windows Host&nbsp;·&nbsp;0.7.1</span>
+      <span class="chip">Windows Host&nbsp;·&nbsp;0.8.0</span>
     </header>
 
     <main class="stage">
@@ -117,7 +117,40 @@
           </div>
           <p class="device-empty" id="device-empty" hidden>Подключённый телефон не указан. Привяжите компьютер кодом из приложения ZanshinDesk, чтобы телефон появился здесь.</p>
 
-          <p class="hint">Компьютер появится в списке устройств приложения ZanshinDesk. Пока это приложение открыто, он остаётся в сети.</p>
+          <!-- Удалённый рабочий стол: WebRTC-трансляция экрана и приём управления -->
+          <div class="glass stream-card" id="stream-card" data-state="idle">
+            <div class="stream-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2.6" y="4.2" width="18.8" height="12.4" rx="2.4"/>
+                <path d="M8 20.2h8M12 16.6v3.6"/>
+                <path d="M10.2 8.6l3.6 1.9-3.6 1.9V8.6z" fill="currentColor" stroke="none"/>
+              </svg>
+              <span class="stream-indicator"></span>
+            </div>
+            <div class="stream-body">
+              <div class="stream-head">
+                <span class="stream-title">Удалённый рабочий стол</span>
+                <span class="stream-badge" id="stream-badge" data-state="idle">
+                  <span class="stream-badge-dot" aria-hidden="true"></span>
+                  <span id="stream-badge-label">Ожидание</span>
+                </span>
+              </div>
+              <div class="stream-status" id="stream-status">Подключаемся к серверу сигнализации…</div>
+              <div class="stream-meta" id="stream-meta" hidden></div>
+              <div class="stream-stats" id="stream-stats" hidden></div>
+              <div class="stream-actions" data-empty="true">
+                <button id="stream-pause" class="btn btn-ghost stream-pause" type="button" hidden>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path id="stream-pause-icon" d="M9 6v12M15 6v12"/>
+                  </svg>
+                  <span class="btn-label" id="stream-pause-label">Приостановить передачу</span>
+                </button>
+                <span class="stream-badge-chip" id="stream-hw" hidden></span>
+              </div>
+            </div>
+          </div>
+
+          <p class="hint">Видео и управление идут напрямую между телефоном и этим компьютером по зашифрованному WebRTC. Сервер только помогает установить соединение.</p>
 
           <!-- Технические детали: сервер, время подключения, параметры телефона -->
           <details class="glass details-card" id="details-card">
@@ -197,7 +230,7 @@
       </section>
     </main>
 
-    <footer class="footer">Только подключение и статус. Без удалённого доступа к экрану.</footer>
+    <footer class="footer">Пока приложение открыто, компьютер остаётся в сети и может принимать удалённое подключение с вашего телефона.</footer>
   </div>
 
   <!-- Подтверждение отвязки -->

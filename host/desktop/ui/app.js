@@ -56,6 +56,18 @@
   const infoDeviceOs = $("info-device-os");
   const infoDeviceActivity = $("info-device-activity");
 
+  const streamCard = $("stream-card");
+  const streamBadge = $("stream-badge");
+  const streamBadgeLabel = $("stream-badge-label");
+  const streamStatusText = $("stream-status");
+  const streamMeta = $("stream-meta");
+  const streamStats = $("stream-stats");
+  const streamActions = document.querySelector(".stream-actions");
+  const streamPause = $("stream-pause");
+  const streamPauseIcon = $("stream-pause-icon");
+  const streamPauseLabel = $("stream-pause-label");
+  const streamHw = $("stream-hw");
+
   const unpairButton = $("unpair-button");
   const confirmBackdrop = $("confirm-backdrop");
   const confirmCancel = $("confirm-cancel");
@@ -65,6 +77,8 @@
   const toast = $("toast");
 
   let currentStatus = null;
+  let streamState = null;
+  let streamPauseBusy = false;
   let pairingRequest = false;
   let unpairing = false;
   let localNotice = null;
@@ -399,6 +413,169 @@
     startSinceTimer();
   }
 
+  /* ---------- Удалённый рабочий стол (WebRTC-трансляция) ---------- */
+
+  function formatKbps(kbps) {
+    const value = Number(kbps);
+    if (!Number.isFinite(value) || value <= 0) return "—";
+    return value >= 1000 ? (value / 1000).toFixed(1).replace(".", ",") + " Мбит/с" : value + " кбит/с";
+  }
+
+  function setStreamLines(metaText, statsText) {
+    if (metaText) {
+      streamMeta.textContent = metaText;
+      streamMeta.hidden = false;
+    } else {
+      streamMeta.textContent = "";
+      streamMeta.hidden = true;
+    }
+    if (statsText) {
+      streamStats.textContent = statsText;
+      streamStats.hidden = false;
+    } else {
+      streamStats.textContent = "";
+      streamStats.hidden = true;
+    }
+  }
+
+  function setStreamEncoder(encoder, hardware) {
+    if (encoder) {
+      streamHw.textContent = (hardware ? "Аппаратный · " : "Программный · ") + encoder;
+      streamHw.dataset.hw = hardware ? "true" : "false";
+      streamHw.hidden = false;
+    } else {
+      streamHw.textContent = "";
+      streamHw.hidden = true;
+    }
+  }
+
+  function renderStream(raw) {
+    const status = raw && typeof raw === "object" ? raw : { state: "idle" };
+    streamState = status;
+    const state = status.state || "idle";
+
+    let cardState = "idle";
+    let badgeState = "idle";
+    let badgeText = "Ожидание";
+    let statusText = "Ожидание подключения телефона…";
+    let metaText = "";
+    let statsText = "";
+    let encoder = status.encoder || null;
+    let hardware = status.hardware === true;
+    let showPause = false;
+    const paused = status.paused === true;
+
+    switch (state) {
+      case "connecting": {
+        cardState = "connecting";
+        badgeState = "connecting";
+        badgeText = "Сигнализация";
+        const attempt = Number(status.attempt || 0);
+        const retry = Number(status.retryInSecs || 0);
+        statusText =
+          (status.message || "Подключение к серверу сигнализации…") +
+          (attempt > 0 && retry > 0 ? " Попытка " + attempt + ", повтор через " + retry + " с." : "");
+        break;
+      }
+      case "ready": {
+        cardState = "ready";
+        badgeState = paused ? "paused" : "ready";
+        badgeText = paused ? "Пауза" : "Готов";
+        statusText = paused
+          ? "Передача приостановлена. Нажмите «Возобновить передачу», чтобы телефон снова видел экран."
+          : "Ожидание подключения телефона. Экран начнёт передаваться, когда вы откроете рабочий стол в приложении ZanshinDesk.";
+        showPause = true;
+        break;
+      }
+      case "negotiating": {
+        cardState = "negotiating";
+        badgeState = "negotiating";
+        badgeText = "Соединение";
+        statusText = "Телефон подключается… Согласовываем защищённое соединение.";
+        showPause = true;
+        break;
+      }
+      case "streaming": {
+        cardState = "streaming";
+        badgeState = paused ? "paused" : "streaming";
+        badgeText = paused ? "Пауза" : "В эфире";
+        statusText = paused
+          ? "Передача приостановлена. Телефон подключён и ждёт возобновления."
+          : "Телефон подключён — экран передаётся напрямую.";
+        const width = Number(status.width || 0);
+        const height = Number(status.height || 0);
+        const fps = Number(status.fps || 0);
+        const targetFps = Number(status.targetFps || 0);
+        const bitrate = Number(status.bitrateKbps || 0);
+        const targetBitrate = Number(status.targetBitrateKbps || 0);
+        const parts = [];
+        if (width > 0 && height > 0) parts.push(width + "×" + height);
+        if (fps > 0) parts.push(fps.toFixed(1).replace(".", ",") + " FPS" + (targetFps > 0 ? " из " + targetFps : ""));
+        if (bitrate > 0) {
+          parts.push(formatKbps(bitrate) + (targetBitrate > 0 ? " (цель " + formatKbps(targetBitrate) + ")" : ""));
+        }
+        metaText = parts.join(" · ");
+
+        const stats = [];
+        if (Number.isFinite(Number(status.rttMs)) && Number(status.rttMs) > 0) stats.push("RTT " + Number(status.rttMs) + " мс");
+        if (Number(status.frames || 0) > 0) stats.push("кадров: " + Number(status.frames));
+        if (Number(status.dropped || 0) > 0) stats.push("пропущено: " + Number(status.dropped));
+        if (Number(status.availableBitrateKbps || 0) > 0) stats.push("канал ≈ " + formatKbps(status.availableBitrateKbps));
+        statsText = stats.join(" · ");
+        showPause = true;
+        break;
+      }
+      case "error": {
+        cardState = "error";
+        badgeState = "error";
+        badgeText = "Ошибка";
+        statusText = status.message || "Не удалось запустить захват экрана. Повторяем попытку…";
+        showPause = false;
+        break;
+      }
+      case "idle":
+      default:
+        break;
+    }
+
+    streamCard.dataset.state = cardState;
+    streamBadge.dataset.state = badgeState;
+    streamBadgeLabel.textContent = badgeText;
+    streamStatusText.textContent = statusText;
+    setStreamLines(metaText, statsText);
+    setStreamEncoder(encoder, hardware);
+    streamPause.hidden = !showPause;
+    streamPause.disabled = streamPauseBusy;
+    streamPause.classList.toggle("loading", streamPauseBusy);
+    streamPauseLabel.textContent = paused ? "Возобновить передачу" : "Приостановить передачу";
+    streamPauseIcon.setAttribute("d", paused ? "M8.5 6.2v11.6l9-5.8-9-5.8z" : "M9 6v12M15 6v12");
+    streamPause.setAttribute("aria-pressed", paused ? "true" : "false");
+    if (streamActions) streamActions.dataset.empty = showPause || !streamHw.hidden ? "false" : "true";
+  }
+
+  streamPause.addEventListener("click", async () => {
+    if (streamPauseBusy || !streamState) return;
+    const nextPaused = !(streamState.paused === true);
+    streamPauseBusy = true;
+    streamPause.disabled = true;
+    streamPause.classList.add("loading");
+    try {
+      await invoke("set_stream_paused", { paused: nextPaused });
+      // Следующее событие stream-status обновит карточку; на случай задержки
+      // сразу отражаем намерение локально.
+      if (streamState) renderStream(Object.assign({}, streamState, { paused: nextPaused }));
+    } catch (error) {
+      showToast(
+        typeof error === "string" ? error : (error && error.message) || "Не удалось изменить состояние передачи."
+      );
+    } finally {
+      streamPauseBusy = false;
+      streamPause.disabled = false;
+      streamPause.classList.remove("loading");
+      if (streamState) renderStream(streamState);
+    }
+  });
+
   function renderStorageError(payload) {
     showView("error");
     codeInput.value = "";
@@ -574,11 +751,21 @@
       await listen("host-status", (event) => {
         render(event.payload);
       });
+      await listen("stream-status", (event) => {
+        renderStream(event.payload);
+      });
     }
 
     try {
       const initial = await invoke("get_status");
       render(initial);
+      if (initial && ["connecting", "online", "reconnecting"].includes(initial.state)) {
+        try {
+          renderStream(await invoke("get_stream_status"));
+        } catch (_) {
+          /* поток ещё не запущен — карточка останется в состоянии ожидания */
+        }
+      }
     } catch (_) {
       showView("pairing");
       showNotice("Не удалось получить состояние приложения. Перезапустите ZanshinDesk Host.", true);

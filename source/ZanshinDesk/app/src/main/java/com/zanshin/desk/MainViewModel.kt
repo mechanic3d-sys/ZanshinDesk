@@ -43,7 +43,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         google = CredentialManagerGoogleIdTokenProvider(application, BuildConfig.GOOGLE_WEB_CLIENT_ID)
     )
     private val backend = BackendApi(transport, auth)
-    private val remote: RemoteConnection = NoHostConnection()
+    private val _controlReady = MutableStateFlow(false)
+    /** DataChannel `control` открыт: можно отправлять мышь/клавиатуру на Host. */
+    val controlReady: StateFlow<Boolean> = _controlReady.asStateFlow()
+    private val remote = WebRtcRemoteConnection(application, transport, auth) { open ->
+        _controlReady.value = open
+    }
 
     private val repository = ComputerRepository(HttpDeviceApi(backend))
     val computers: StateFlow<ComputersState> = repository.state
@@ -682,6 +687,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect(computer: Computer) {
         connectionJob?.cancel()
+        _controlReady.value = false
         connectionJob = viewModelScope.launch {
             remote.connect(computer).collect { _session.value = Session(computer, it) }
         }
@@ -689,8 +695,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         connectionJob?.cancel()
+        connectionJob = null
+        _controlReady.value = false
         _session.value = null
     }
+
+    /** Прикрепляет SurfaceViewRenderer к активному видеотреку (Stage 2). */
+    fun attachRenderer(renderer: org.webrtc.VideoSink) = remote.attachRenderer(renderer)
+
+    fun detachRenderer(renderer: org.webrtc.VideoSink) = remote.detachRenderer(renderer)
+
+    /** Отправляет JSON-команду управления по WebRTC DataChannel `control`. */
+    fun sendControl(json: String): Boolean = remote.sendControl(json)
 
     fun signIn() {
         if (authBusy()) return
