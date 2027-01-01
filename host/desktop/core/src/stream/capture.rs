@@ -268,10 +268,9 @@ fn composite_cursor(
                 } else {
                     let inv = 255 - alpha;
                     for channel in 0..3 {
-                        dst_px[channel] = ((src[channel] as u32 * alpha
-                            + dst_px[channel] as u32 * inv
-                            + 127)
-                            / 255) as u8;
+                        dst_px[channel] =
+                            ((src[channel] as u32 * alpha + dst_px[channel] as u32 * inv + 127)
+                                / 255) as u8;
                     }
                 }
                 dst_px[3] = 255;
@@ -586,23 +585,14 @@ mod tests {
             hot_x: 1,
             hot_y: 1,
             // BGRA: opaque red, half-alpha green, transparent, opaque blue.
-            data: vec![
-                0, 0, 255, 255, 0, 255, 0, 128, 0, 0, 0, 0, 255, 0, 0, 255,
-            ],
+            data: vec![0, 0, 255, 255, 0, 255, 0, 128, 0, 0, 0, 0, 255, 0, 0, 255],
         };
         let pos = CursorPosition {
             x: 3,
             y: 4,
             visible: true,
         };
-        assert!(composite_cursor(
-            &mut pixels,
-            32,
-            8,
-            8,
-            Some(&shape),
-            &pos
-        ));
+        assert!(composite_cursor(&mut pixels, 32, 8, 8, Some(&shape), &pos));
         let at = |x: usize, y: usize| -> (u8, u8, u8) {
             let i = y * 32 + x * 4;
             (pixels[i], pixels[i + 1], pixels[i + 2])
@@ -634,14 +624,7 @@ mod tests {
             y: 2,
             visible: true,
         };
-        assert!(composite_cursor(
-            &mut pixels,
-            32,
-            8,
-            3,
-            Some(&shape),
-            &pos
-        ));
+        assert!(composite_cursor(&mut pixels, 32, 8, 3, Some(&shape), &pos));
         // Row 2, screen x=2 (shape x=0): AND=0 XOR=1 -> white.
         let i = 2 * 32 + 2 * 4;
         assert_eq!(&pixels[i..i + 3], &[255, 255, 255]);
@@ -654,14 +637,7 @@ mod tests {
             y: 100,
             visible: true,
         };
-        assert!(!composite_cursor(
-            &mut pixels,
-            32,
-            8,
-            3,
-            Some(&shape),
-            &pos
-        ));
+        assert!(!composite_cursor(&mut pixels, 32, 8, 3, Some(&shape), &pos));
     }
 
     #[test]
@@ -682,14 +658,7 @@ mod tests {
             y: 0,
             visible: false,
         };
-        assert!(!composite_cursor(
-            &mut pixels,
-            16,
-            2,
-            2,
-            Some(&shape),
-            &pos
-        ));
+        assert!(!composite_cursor(&mut pixels, 16, 2, 2, Some(&shape), &pos));
         assert_eq!(pixels, before);
     }
 

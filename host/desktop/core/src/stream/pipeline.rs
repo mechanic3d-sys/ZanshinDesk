@@ -681,8 +681,12 @@ fn run_pipeline(
                         frame_interval = interval_for_fps(fps);
                         consecutive_encoder_errors = 0;
                         force_keyframe = true;
-                        have_frame =
-                            snapshot_latest(&mut capture, output_width, output_height, &mut last_nv12);
+                        have_frame = snapshot_latest(
+                            &mut capture,
+                            output_width,
+                            output_height,
+                            &mut last_nv12,
+                        );
                         next_due = Instant::now();
                         emit_started(&event_tx, output_width, output_height, bitrate, &encoder);
                     }
