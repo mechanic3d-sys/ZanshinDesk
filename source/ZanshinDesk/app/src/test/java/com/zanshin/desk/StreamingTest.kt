@@ -162,6 +162,17 @@ class StreamingTest {
         assertEquals(0.5, move["x"]!!.jsonPrimitive.content.toDouble(), 0.0001)
         assertEquals(1.0, move["y"]!!.jsonPrimitive.content.toDouble(), 0.0001)
 
+        val relative = Json.parseToJsonElement(controlMouseMoveBy(0.0123f, -0.0456f)).jsonObject
+        assertEquals("mouse_move_relative", relative["type"]?.jsonPrimitive?.content)
+        assertEquals(0.0123, relative["dx"]!!.jsonPrimitive.content.toDouble(), 0.0001)
+        assertEquals(-0.0456, relative["dy"]!!.jsonPrimitive.content.toDouble(), 0.0001)
+        assertEquals(
+            0.0,
+            Json.parseToJsonElement(controlMouseMoveBy(Float.NaN, Float.POSITIVE_INFINITY))
+                .jsonObject["dx"]!!.jsonPrimitive.content.toDouble(),
+            0.0
+        )
+
         val tap = Json.parseToJsonElement(controlMouseButton("left", "tap", 0.25f, 0.75f)).jsonObject
         assertEquals("mouse_button", tap["type"]?.jsonPrimitive?.content)
         assertEquals("left", tap["button"]?.jsonPrimitive?.content)

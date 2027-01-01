@@ -8,6 +8,7 @@
 //!
 //! Protocol:
 //! - `{"type":"mouse_move","x":0.5,"y":0.25}`
+//! - `{"type":"mouse_move_relative","dx":0.01,"dy":-0.02}` (touchpad-style deltas)
 //! - `{"type":"mouse_button","button":"left"|"right"|"middle","action":"down"|"up"|"tap","x":...,"y":...}`
 //!   (`x`/`y` are optional and move the cursor before the button event)
 //! - `{"type":"mouse_wheel","delta":1.0}` (notches, positive scrolls up)
@@ -20,6 +21,7 @@
 use serde_json::Value;
 
 use super::pipeline::StreamSettings;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -27,9 +29,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
     VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+};
 
 const MAX_TEXT_UNITS: usize = 512;
 const MAX_WHEEL_NOTCHES: f64 = 60.0;
+/// Relative deltas are normalized to one primary-screen width/height and
+/// stored as 1/10000 units so parsing stays integer-comparable and lossless.
+const RELATIVE_UNITS_PER_SCREEN: f64 = 10_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonAction {
@@ -52,6 +60,10 @@ pub enum ControlEvent {
     MouseMove {
         x: i32,
         y: i32,
+    },
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
     },
     MouseButton {
         button: MouseButton,
@@ -80,6 +92,11 @@ pub fn parse_control_event(value: &Value) -> Option<ControlEvent> {
         "mouse_move" => {
             let (x, y) = normalized_point(value)?;
             Some(ControlEvent::MouseMove { x, y })
+        }
+        "mouse_move_relative" => {
+            let dx = relative_delta(value.get("dx")?.as_f64()?);
+            let dy = relative_delta(value.get("dy")?.as_f64()?);
+            Some(ControlEvent::MouseMoveRelative { dx, dy })
         }
         "mouse_button" => {
             let button = parse_button(value.get("button")?.as_str()?)?;
@@ -189,6 +206,9 @@ fn execute_event(event: ControlEvent) {
         ControlEvent::MouseMove { x, y } => {
             send_mouse_absolute(MOUSEEVENTF_MOVE, x, y);
         }
+        ControlEvent::MouseMoveRelative { dx, dy } => {
+            send_mouse_relative(dx, dy);
+        }
         ControlEvent::MouseButton {
             button,
             action,
@@ -273,6 +293,14 @@ pub fn absolute_coord(normalized: f64) -> i32 {
     (clamped * 65535.0).round() as i32
 }
 
+/// Converts a normalized relative cursor delta into 1/10000-screen units.
+pub fn relative_delta(normalized: f64) -> i32 {
+    if !normalized.is_finite() {
+        return 0;
+    }
+    (normalized.clamp(-1.0, 1.0) * RELATIVE_UNITS_PER_SCREEN).round() as i32
+}
+
 /// Converts wheel notches to Windows `mouseData` units (120 per notch).
 pub fn wheel_delta(notches: f64) -> i32 {
     if !notches.is_finite() {
@@ -308,6 +336,29 @@ fn mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) -> I
 
 fn send_mouse_absolute(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32) {
     send_mouse(&[mouse_input(flags | MOUSEEVENTF_ABSOLUTE, dx, dy, 0)]);
+}
+
+/// Moves the cursor by a screen-relative delta from its real current position.
+/// Absolute injection keeps the touchpad travel 1:1 with desktop pixels instead
+/// of inheriting Windows pointer acceleration, and keeps edges/clamping exact.
+fn send_mouse_relative(dx_units: i32, dy_units: i32) {
+    if dx_units == 0 && dy_units == 0 {
+        return;
+    }
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if width <= 1 || height <= 1 {
+        return;
+    }
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
+    }
+    let nx = (cursor.x as f64 + dx_units as f64 * width as f64 / RELATIVE_UNITS_PER_SCREEN)
+        / (width - 1) as f64;
+    let ny = (cursor.y as f64 + dy_units as f64 * height as f64 / RELATIVE_UNITS_PER_SCREEN)
+        / (height - 1) as f64;
+    send_mouse_absolute(MOUSEEVENTF_MOVE, absolute_coord(nx), absolute_coord(ny));
 }
 
 fn send_mouse(events: &[INPUT]) {
@@ -370,6 +421,16 @@ mod tests {
     }
 
     #[test]
+    fn relative_cursor_delta_uses_integer_screen_units() {
+        assert_eq!(relative_delta(0.0), 0);
+        assert_eq!(relative_delta(0.25), 2500);
+        assert_eq!(relative_delta(-0.5), -5000);
+        assert_eq!(relative_delta(100.0), 10_000);
+        assert_eq!(relative_delta(-100.0), -10_000);
+        assert_eq!(relative_delta(f64::NAN), 0);
+    }
+
+    #[test]
     fn wheel_notches_map_to_windows_delta() {
         assert_eq!(wheel_delta(1.0), 120);
         assert_eq!(wheel_delta(-1.0), -120);
@@ -385,6 +446,13 @@ mod tests {
             Some(ControlEvent::MouseMove {
                 x: absolute_coord(0.25),
                 y: absolute_coord(0.5)
+            })
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_move_relative", "dx": 0.25, "dy": -0.5})),
+            Some(ControlEvent::MouseMoveRelative {
+                dx: 2500,
+                dy: -5000
             })
         );
         assert_eq!(
@@ -443,6 +511,10 @@ mod tests {
         );
         assert_eq!(
             parse_control_event(&json!({"type": "mouse_move", "x": "left", "y": 0.5})),
+            None
+        );
+        assert_eq!(
+            parse_control_event(&json!({"type": "mouse_move_relative", "dx": 0.1})),
             None
         );
         assert_eq!(parse_control_event(&json!({"type": "text"})), None);

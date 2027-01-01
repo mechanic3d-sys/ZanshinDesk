@@ -301,20 +301,26 @@ class ViewerInteractionTest {
     }
 
     @Test
-    fun cursorModeMovesAbsolutelyAndTapsInPlace() {
+    fun cursorModeMovesRelativelyWithoutJumpingAndTapsInPlace() {
         val machine = engine()
+        // Touchdown only anchors the touchpad swipe: no absolute cursor jump.
+        assertTrue(machine.move(listOf(pointer(1, 100f, 100f)), 0, mode = TouchMode.Cursor).isEmpty())
+        // Motion within touch slop is not sent yet.
+        assertTrue(machine.move(listOf(pointer(1, 104f, 103f)), 20, mode = TouchMode.Cursor).isEmpty())
+        // Crossing slop sends travel from the anchor point, not absolute coordinates.
         assertEquals(
-            listOf<GestureEffect>(GestureEffect.PointerMove(100f, 100f)),
-            machine.move(listOf(pointer(1, 100f, 100f)), 0, mode = TouchMode.Cursor)
+            listOf<GestureEffect>(GestureEffect.PointerMoveBy(30f, 15f)),
+            machine.move(listOf(pointer(1, 130f, 115f)), 30, mode = TouchMode.Cursor)
         )
-        val move = machine.move(listOf(pointer(1, 130f, 115f)), 30, mode = TouchMode.Cursor)
-        assertEquals(listOf<GestureEffect>(GestureEffect.PointerMove(130f, 115f)), move)
+        // Further movement is incremental so total travel stays 1:1 with the finger.
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.PointerMoveBy(10f, -5f)),
+            machine.move(listOf(pointer(1, 140f, 110f)), 45, mode = TouchMode.Cursor)
+        )
         assertTrue(machine.move(emptyList(), 80, mode = TouchMode.Cursor).isEmpty())
 
-        assertEquals(
-            listOf<GestureEffect>(GestureEffect.PointerMove(300f, 300f)),
-            machine.move(listOf(pointer(2, 300f, 300f)), 100, mode = TouchMode.Cursor)
-        )
+        // A separate tap does not move the cursor; it clicks at its current spot.
+        assertTrue(machine.move(listOf(pointer(2, 300f, 300f)), 100, mode = TouchMode.Cursor).isEmpty())
         assertEquals(
             listOf<GestureEffect>(GestureEffect.Tap(300f, 300f, "left")),
             machine.move(emptyList(), 150, mode = TouchMode.Cursor)
@@ -342,7 +348,7 @@ class ViewerInteractionTest {
             machine.onLongPress(1460)
         )
         assertEquals(
-            listOf<GestureEffect>(GestureEffect.PointerMove(260f, 250f)),
+            listOf<GestureEffect>(GestureEffect.PointerMoveBy(60f, 30f)),
             machine.move(listOf(pointer(2, 260f, 250f)), 1500, mode = TouchMode.Cursor)
         )
         assertEquals(

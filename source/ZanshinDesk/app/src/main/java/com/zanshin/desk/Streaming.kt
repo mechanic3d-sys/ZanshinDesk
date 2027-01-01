@@ -619,8 +619,8 @@ fun mapNormalizedToViewWithViewport(
 }
 
 /**
- * Converts a drag in view pixels into normalized desktop motion. Kept for
- * callers/tests that used the earlier relative-cursor model.
+ * Converts a one-finger drag in view pixels into normalized desktop motion for
+ * relative Cursor mode, accounting for display mode, zoom and pan.
  */
 fun cursorDeltaToNormalized(
     dx: Float,
@@ -716,6 +716,19 @@ fun normalizedCoordinate(value: Float): Double {
     val clamped = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
     return (clamped * 10000f).roundToInt() / 10000.0
 }
+
+/** Округляет нормализованную дельту курсора до 4 знаков; ограничение защищает от рывков. */
+fun normalizedDelta(value: Float): Double {
+    if (!value.isFinite()) return 0.0
+    return (value.coerceIn(-8f, 8f) * 10000f).roundToInt() / 10000.0
+}
+
+/** `{"type":"mouse_move_relative","dx":...,"dy":...}` — дельта в долях экрана. */
+fun controlMouseMoveBy(dx: Float, dy: Float): String = buildJsonObject {
+    put("type", "mouse_move_relative")
+    put("dx", normalizedDelta(dx))
+    put("dy", normalizedDelta(dy))
+}.toString()
 
 /** `{"type":"mouse_move","x":...,"y":...}` */
 fun controlMouseMove(x: Float, y: Float): String = buildJsonObject {

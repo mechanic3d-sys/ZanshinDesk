@@ -142,7 +142,8 @@ private fun Context.findActivity(): Activity? {
  *
  * Жесты (чистая логика — в [RemoteGestureEngine]):
  *  - один палец: в режиме «Касание» тап — клик в точке, удержание — ПКМ;
- *    в режиме «Курсор» свайп двигает курсор, тап — ЛКМ, удержание — ПКМ;
+ *    в режиме «Курсор» свайп двигает курсор относительно (как тачпад),
+ *    тап — ЛКМ в текущей позиции, удержание + свайп — перетаскивание;
  *  - два пальца: щипок — масштаб 1×..3×, перетаскивание — панорама
  *    увеличенного изображения, а при 1× — прокрутка колесом;
  *  - три пальца (короткий тап) — средняя кнопка;
@@ -402,31 +403,57 @@ fun ConnectionScreen(
         val vh = viewSize.height.toFloat()
         for (effect in effects) {
             when (effect) {
-                is GestureEffect.PointerMove -> {
+                is GestureEffect.PointerMoveBy -> {
                     if (!controlReady || !controlEnabled) continue
-                    val point = currentNormalized(effect.x, effect.y) ?: continue
-                    sendControl(controlMouseMove(point.x, point.y))
+                    val delta = cursorDeltaToNormalized(
+                        effect.dx, effect.dy, vw, vh,
+                        videoWidth, videoHeight, viewport, settings.displayMode
+                    ) ?: continue
+                    if (delta.x != 0f || delta.y != 0f) {
+                        sendControl(controlMouseMoveBy(delta.x, delta.y))
+                    }
                 }
 
                 is GestureEffect.Tap -> {
                     if (!controlReady || !controlEnabled) continue
-                    val point = currentNormalized(effect.x, effect.y) ?: continue
+                    val cursorMode = settings.touchMode == TouchMode.Cursor
+                    val point = if (cursorMode) null else currentNormalized(effect.x, effect.y) ?: continue
                     if (leftButtonDown && effect.button == "left") {
-                        // Тап при зажатой ЛКМ отпускает кнопку в точке касания.
+                        // Тап при зажатой ЛКМ отпускает кнопку: в режиме курсора
+                        // в его текущей позиции, в режиме касания — в точке тапа.
                         leftButtonDown = false
                         gestureButtonDown = false
-                        sendControl(controlMouseButton("left", "up", point.x, point.y))
+                        sendControl(
+                            if (point != null) {
+                                controlMouseButton("left", "up", point.x, point.y)
+                            } else {
+                                controlMouseButton("left", "up")
+                            }
+                        )
                     } else if (!leftButtonDown) {
-                        sendControl(controlMouseButton(effect.button, "tap", point.x, point.y))
+                        sendControl(
+                            if (point != null) {
+                                controlMouseButton(effect.button, "tap", point.x, point.y)
+                            } else {
+                                controlMouseButton(effect.button, "tap")
+                            }
+                        )
                     }
                 }
 
                 is GestureEffect.ButtonDown -> {
                     if (!controlReady || !controlEnabled) continue
-                    val point = currentNormalized(effect.x, effect.y) ?: continue
+                    val cursorMode = settings.touchMode == TouchMode.Cursor
+                    val point = if (cursorMode) null else currentNormalized(effect.x, effect.y) ?: continue
                     gestureButtonDown = true
                     if (!leftButtonDown) {
-                        sendControl(controlMouseButton("left", "down", point.x, point.y))
+                        sendControl(
+                            if (point != null) {
+                                controlMouseButton("left", "down", point.x, point.y)
+                            } else {
+                                controlMouseButton("left", "down")
+                            }
+                        )
                     }
                 }
 
@@ -1319,7 +1346,7 @@ private fun StreamSettingsSheet(
         )
         Text(
             if (settings.touchMode == TouchMode.Cursor) {
-                "Курсор (по умолчанию): касание/свайп перемещает настоящий курсор Windows точно в точку касания; тап — ЛКМ, два пальца тап — ПКМ, удержание и свайп — перетаскивание. Два пальца: щипок — масштаб, свободные оси — панорама/прокрутка."
+                "Курсор (как тачпад): свайп одним пальцем двигает настоящий курсор Windows относительно пальца, без прыжка в точку касания. Тап — ЛКМ в текущей позиции курсора, два пальца тап — ПКМ, удержание и свайп — перетаскивание. Два пальца: щипок — масштаб, свободные оси — панорама/прокрутка."
             } else {
                 "Касание: тап — ЛКМ в точке, удержание — ПКМ, два пальца тап — ПКМ, три пальца — средняя кнопка. Два пальца: щипок — масштаб, свободные оси — панорама/прокрутка."
             },

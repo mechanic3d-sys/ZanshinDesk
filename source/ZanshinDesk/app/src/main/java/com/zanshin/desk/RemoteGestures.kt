@@ -18,12 +18,12 @@ data class GestureConfig(
     val palmSizePx: Float = Float.MAX_VALUE,
     val pinchSlopPx: Float = 24f,
     val wheelStepPx: Float = 48f,
-    @Suppress("unused") val cursorGain: Float = 1f
+    val cursorGain: Float = 1f
 )
 
 sealed interface GestureEffect {
-    /** Absolute pointer position in view pixels (Cursor mode moves the Windows cursor). */
-    data class PointerMove(val x: Float, val y: Float) : GestureEffect
+    /** Relative cursor travel in view pixels (Cursor mode works like a touchpad). */
+    data class PointerMoveBy(val dx: Float, val dy: Float) : GestureEffect
 
     /** Absolute click in view coordinates (touch/direct mode and cursor-mode taps). */
     data class Tap(val x: Float, val y: Float, val button: String = "left") : GestureEffect
@@ -46,10 +46,12 @@ sealed interface GestureEffect {
  * Design rules:
  *  - coordinates are absolute view coordinates transformed by the UI through the
  *    current display mode (Fit/Fill/Stretch), viewport zoom and pan;
- *  - Cursor mode: one finger moves the real Windows cursor, a tap is a left
- *    click, holding still starts a held left-button drag (move, then release),
- *    two-finger tap is a right click, pinch zooms, free-axis two-finger drag
- *    pans the viewport, remaining vertical free-axis drag scrolls the wheel;
+ *  - Cursor mode is a relative touchpad: swiping moves the real Windows cursor
+ *    by the finger's travel without jumping to the touch point; a tap is a
+ *    left click at the current cursor, holding still starts a held
+ *    left-button drag (move, then release), two-finger tap is a right click,
+ *    pinch zooms, free-axis two-finger drag pans the viewport, remaining
+ *    vertical free-axis drag scrolls the wheel;
  *  - Touch (Direct) mode: a tap clicks at that point, long press is a right
  *    click, a drag pans only when the viewport can pan, otherwise it is ignored
  *    (no accidental clicks while scrolling/zooming);
@@ -142,12 +144,8 @@ class RemoteGestureEngine(private val config: GestureConfig) {
             if (prevCount == 0 || active.keys.first() != pointer.id) {
                 beginSingle(pointer, nowMs, controlEnabled, touchMode, panX, panY)
                 replaceActive(current)
-                // Cursor mode: even a simple touch immediately moves the real
-                // Windows cursor to the touched point (absolute mapping); a
-                // release without movement then clicks at that same point.
-                if (controlEnabled && touchMode == TouchMode.Cursor) {
-                    effects.add(GestureEffect.PointerMove(pointer.x, pointer.y))
-                }
+                // Cursor mode: touching down only anchors a future relative
+                // swipe; the Windows cursor must not jump under the finger.
                 return effects
             }
             when (state) {
@@ -156,8 +154,15 @@ class RemoteGestureEngine(private val config: GestureConfig) {
                 )
 
                 State.PointerDrag -> {
-                    if (pointer.x != lastSingleX || pointer.y != lastSingleY) {
-                        effects.add(GestureEffect.PointerMove(pointer.x, pointer.y))
+                    val dx = pointer.x - lastSingleX
+                    val dy = pointer.y - lastSingleY
+                    if (dx != 0f || dy != 0f) {
+                        effects.add(
+                            GestureEffect.PointerMoveBy(
+                                dx * config.cursorGain,
+                                dy * config.cursorGain
+                            )
+                        )
                     }
                 }
 
@@ -313,7 +318,14 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         }
         if (gestureControl && gestureTouchMode == TouchMode.Cursor) {
             state = State.PointerDrag
-            effects.add(GestureEffect.PointerMove(pointer.x, pointer.y))
+            // Include the travel accumulated before crossing touch slop so
+            // the cursor keeps up with the finger from the first move.
+            effects.add(
+                GestureEffect.PointerMoveBy(
+                    (pointer.x - startX) * config.cursorGain,
+                    (pointer.y - startY) * config.cursorGain
+                )
+            )
         } else if (gesturePanX || gesturePanY) {
             state = State.ViewportPan
             addPan(pointer.x - lastSingleX, pointer.y - lastSingleY, effects)
