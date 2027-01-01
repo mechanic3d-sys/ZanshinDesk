@@ -95,13 +95,33 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 
 private val ScreenBackground = Color(0xFF050818)
 private val ControlBarGlass = Color(0xCC0C1233)
+private const val HUD_AUTO_HIDE_MS = 3_000L
+private const val HUD_ACTIVITY_THROTTLE_MS = 200L
 
 private class TimerHolder {
     var job: Job? = null
+    var lastActivityMs: Long = 0L
+}
+
+private class RemoteRendererHolder {
+    var renderer: SurfaceViewRenderer? = null
+    var sink: VideoSink? = null
+}
+
+/** Counts frames presented by the renderer without touching the frame itself. */
+private class CountingVideoSink(
+    private val target: VideoSink,
+    private val tracker: RenderFpsTracker
+) : VideoSink {
+    override fun onFrame(frame: VideoFrame) {
+        tracker.onFrame(SystemClock.elapsedRealtime())
+        target.onFrame(frame)
+    }
 }
 
 private fun Context.findActivity(): Activity? {
@@ -148,26 +168,31 @@ fun ConnectionScreen(
     val settings = viewerSettings
 
     var showSettings by remember { mutableStateOf(false) }
-
-    var controlEnabled by remember { mutableStateOf(false) }
+    var hudVisible by remember { mutableStateOf(true) }
+    // После подключения управление включено по умолчанию; канал ещё может
+    // доготавливаться (controlReady), а Cursor mode — режим по умолчанию.
+    var controlEnabled by remember { mutableStateOf(true) }
     var leftButtonDown by remember { mutableStateOf(false) }
+    var gestureButtonDown by remember { mutableStateOf(false) }
     var keyboardOpen by remember { mutableStateOf(false) }
     var typedText by remember { mutableStateOf("") }
-    var cursorPos by remember { mutableStateOf<NormalizedPoint?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     var viewport by remember { mutableStateOf(ViewportTransform()) }
+    var renderFps by remember { mutableStateOf<Int?>(null) }
 
     val sendControl by rememberUpdatedState(onSendControl)
     val attachRenderer by rememberUpdatedState(onAttachRenderer)
     val detachRenderer by rememberUpdatedState(onDetachRenderer)
-    val latestLeftDown = rememberUpdatedState(leftButtonDown)
-    val latestControlReady = rememberUpdatedState(controlReady)
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+    val displayRefreshRate = remember(activity) {
+        runCatching { activity?.windowManager?.defaultDisplay?.refreshRate ?: 60f }
+            .getOrDefault(60f)
+    }
 
     val gestureConfig = remember(density) {
         with(density) {
@@ -185,73 +210,160 @@ fun ConnectionScreen(
     }
     val gestureEngine = remember(gestureConfig) { RemoteGestureEngine(gestureConfig) }
     val longPressTimer = remember { TimerHolder() }
+    val hudTimer = remember { TimerHolder() }
+    val renderTracker = remember { RenderFpsTracker() }
+    val renderHolder = remember { RemoteRendererHolder() }
 
-    // Явное закрытие: сначала отпускаем зажатую ЛКМ (пока DataChannel ещё
+    fun cancelHudTimer() {
+        hudTimer.job?.cancel()
+        hudTimer.job = null
+    }
+
+    fun scheduleHudHide() {
+        cancelHudTimer()
+        if (!connected || !hudVisible || showSettings || keyboardOpen) return
+        hudTimer.job = scope.launch {
+            delay(HUD_AUTO_HIDE_MS)
+            if (!showSettings && !keyboardOpen) hudVisible = false
+        }
+    }
+
+    /** Любое касание/движение/открытие меню показывает HUD и перезапускает таймер. */
+    fun markUserActivity() {
+        if (!connected) return
+        if (!hudVisible) hudVisible = true
+        if (showSettings) {
+            cancelHudTimer()
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (hudTimer.job?.isActive == true && now - hudTimer.lastActivityMs in 0..HUD_ACTIVITY_THROTTLE_MS) {
+            return
+        }
+        hudTimer.lastActivityMs = now
+        scheduleHudHide()
+    }
+
+    fun toggleHud() {
+        if (hudVisible) {
+            hudVisible = false
+            cancelHudTimer()
+        } else {
+            hudVisible = true
+            scheduleHudHide()
+        }
+    }
+
+    fun releaseHeldButtons(allowSend: Boolean) {
+        if (leftButtonDown) {
+            leftButtonDown = false
+            if (allowSend) sendControl(controlMouseButton("left", "up"))
+        }
+        if (gestureButtonDown) {
+            gestureButtonDown = false
+            if (allowSend) sendControl(controlMouseButton("left", "up"))
+        }
+    }
+
+    // Явное закрытие: сначала отпускаем зажатые кнопки (пока DataChannel ещё
     // открыт), затем отключаемся. Это предотвращает «залипшую» кнопку мыши.
     fun closeConnection() {
         longPressTimer.job?.cancel()
         longPressTimer.job = null
+        cancelHudTimer()
         gestureEngine.cancel()
-        if (leftButtonDown) {
-            leftButtonDown = false
-            if (controlReady) sendControl(controlMouseButton("left", "up"))
-        }
+        releaseHeldButtons(controlReady)
         onClose()
     }
 
     BackHandler(onBack = { if (showSettings) showSettings = false else closeConnection() })
 
-    // --- Полноэкранный режим: скрываем системные панели, возвращаем при выходе ---
-    DisposableEffect(activity) {
-        val window = activity?.window
-        if (window != null) {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
+    // --- Ориентация: горизонтально при подключении, обычная после выхода ---
+    LaunchedEffect(settings.orientation, activity) {
+        if (activity != null) {
+            activity.requestedOrientation = when (settings.orientation) {
+                // Auto означает «горизонтально при подключении», а после
+                // закрытия экрана трансляции возвращается обычная ориентация.
+                ScreenOrientation.Auto -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                ScreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                ScreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
         }
+    }
+
+    // --- Fullscreen: отдельный переключатель системных панелей ---
+    LaunchedEffect(settings.fullscreen, activity) {
+        val window = activity?.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (settings.fullscreen) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    DisposableEffect(activity) {
         onDispose {
-            if (window != null) {
+            if (activity != null) {
+                val window = activity.window
                 WindowCompat.getInsetsController(window, window.decorView)
                     .show(WindowInsetsCompat.Type.systemBars())
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
             longPressTimer.job?.cancel()
+            cancelHudTimer()
             gestureEngine.cancel()
-            if (latestLeftDown.value && latestControlReady.value) {
-                sendControl(controlMouseButton("left", "up"))
+            if (renderHolder.sink != null) {
+                detachRenderer(renderHolder.sink!!)
+                renderHolder.sink = null
             }
+            releaseHeldButtons(controlReady)
         }
     }
 
-    LaunchedEffect(settings.orientation, activity) {
-        if (activity != null) {
-            activity.requestedOrientation = when (settings.orientation) {
-                ScreenOrientation.Auto -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                ScreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                ScreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            }
-            val window = activity.window
-            WindowCompat.getInsetsController(window, window.decorView)
-                .hide(WindowInsetsCompat.Type.systemBars())
+    // Новое подключение: управление и HUD включены по умолчанию.
+    LaunchedEffect(controlReady) {
+        if (controlReady) controlEnabled = true
+    }
+    LaunchedEffect(connected) {
+        if (connected) {
+            hudVisible = true
+            renderTracker.reset()
+            scheduleHudHide()
+        } else {
+            cancelHudTimer()
+            hudVisible = true
+            renderFps = null
+            renderTracker.reset()
+            viewport = ViewportTransform()
+        }
+    }
+    LaunchedEffect(showSettings) {
+        if (showSettings) {
+            cancelHudTimer()
+        } else {
+            if (connected) markUserActivity()
+        }
+    }
+    LaunchedEffect(connected, renderTracker) {
+        while (connected) {
+            delay(500L)
+            renderFps = renderTracker.fps(SystemClock.elapsedRealtime())
         }
     }
 
     // Сброс временных состояний при обрыве связи или закрытии канала управления.
     LaunchedEffect(connected, controlReady, controlEnabled) {
         if (!connected || !controlReady || !controlEnabled) {
-            if (leftButtonDown) {
-                leftButtonDown = false
-                if (connected && controlReady && controlEnabled) {
-                    sendControl(controlMouseButton("left", "up"))
-                }
-            }
+            releaseHeldButtons(connected && controlReady)
             keyboardOpen = false
             longPressTimer.job?.cancel()
+            longPressTimer.job = null
             gestureEngine.cancel()
         }
         if (!connected) {
-            cursorPos = null
             viewport = ViewportTransform()
         }
     }
@@ -259,16 +371,18 @@ fun ConnectionScreen(
         if (!keyboardOpen) {
             focusManager.clearFocus()
             keyboard?.hide()
+            if (connected && !showSettings) markUserActivity()
         }
     }
-    LaunchedEffect(videoWidth, videoHeight, viewSize) {
+    LaunchedEffect(videoWidth, videoHeight, viewSize, settings.displayMode) {
         if (viewSize.width > 0 && viewSize.height > 0) {
             viewport = clampViewport(
                 viewport,
                 viewSize.width.toFloat(),
                 viewSize.height.toFloat(),
                 videoWidth,
-                videoHeight
+                videoHeight,
+                settings.displayMode
             )
         }
     }
@@ -278,22 +392,8 @@ fun ConnectionScreen(
         return mapTouchToNormalizedWithViewport(
             x, y,
             viewSize.width.toFloat(), viewSize.height.toFloat(),
-            videoWidth, videoHeight, viewport
+            videoWidth, videoHeight, viewport, settings.displayMode
         )
-    }
-
-    fun sendButtonTap(button: String, point: NormalizedPoint?) {
-        if (point != null) {
-            cursorPos = point
-            sendControl(controlMouseButton(button, "tap", point.x, point.y))
-        } else {
-            val fallback = cursorPos
-            if (fallback != null) {
-                sendControl(controlMouseButton(button, "tap", fallback.x, fallback.y))
-            } else {
-                sendControl(controlMouseButton(button, "tap"))
-            }
-        }
     }
 
     fun handleEffects(effects: List<GestureEffect>) {
@@ -302,39 +402,39 @@ fun ConnectionScreen(
         val vh = viewSize.height.toFloat()
         for (effect in effects) {
             when (effect) {
-                is GestureEffect.CursorMove -> {
-                    if (!controlReady) continue
-                    val delta = cursorDeltaToNormalized(
-                        effect.dx, effect.dy, vw, vh, videoWidth, videoHeight, viewport
-                    ) ?: continue
-                    val base = cursorPos ?: NormalizedPoint(0.5f, 0.5f)
-                    val next = NormalizedPoint(
-                        (base.x + delta.x).coerceIn(0f, 1f),
-                        (base.y + delta.y).coerceIn(0f, 1f)
-                    )
-                    cursorPos = next
-                    sendControl(controlMouseMove(next.x, next.y))
+                is GestureEffect.PointerMove -> {
+                    if (!controlReady || !controlEnabled) continue
+                    val point = currentNormalized(effect.x, effect.y) ?: continue
+                    sendControl(controlMouseMove(point.x, point.y))
                 }
 
                 is GestureEffect.Tap -> {
-                    if (!controlReady) continue
+                    if (!controlReady || !controlEnabled) continue
                     val point = currentNormalized(effect.x, effect.y) ?: continue
                     if (leftButtonDown && effect.button == "left") {
-                        // Тап при зажатой ЛКМ отпускает кнопку.
+                        // Тап при зажатой ЛКМ отпускает кнопку в точке касания.
                         leftButtonDown = false
-                        sendControl(controlMouseButton("left", "up"))
+                        gestureButtonDown = false
+                        sendControl(controlMouseButton("left", "up", point.x, point.y))
                     } else if (!leftButtonDown) {
-                        sendButtonTap(effect.button, point)
+                        sendControl(controlMouseButton(effect.button, "tap", point.x, point.y))
                     }
                 }
 
-                is GestureEffect.ClickAtCursor -> {
-                    if (!controlReady) continue
-                    if (leftButtonDown && effect.button == "left") {
+                is GestureEffect.ButtonDown -> {
+                    if (!controlReady || !controlEnabled) continue
+                    val point = currentNormalized(effect.x, effect.y) ?: continue
+                    gestureButtonDown = true
+                    if (!leftButtonDown) {
+                        sendControl(controlMouseButton("left", "down", point.x, point.y))
+                    }
+                }
+
+                is GestureEffect.ButtonUp -> {
+                    if (gestureButtonDown) {
+                        gestureButtonDown = false
                         leftButtonDown = false
-                        sendControl(controlMouseButton("left", "up"))
-                    } else if (!leftButtonDown) {
-                        sendButtonTap(effect.button, null)
+                        if (controlReady) sendControl(controlMouseButton("left", "up"))
                     }
                 }
 
@@ -348,14 +448,15 @@ fun ConnectionScreen(
                     if (vw <= 0f || vh <= 0f) continue
                     viewport = zoomViewport(
                         viewport, effect.factor, effect.focusX, effect.focusY,
-                        vw, vh, videoWidth, videoHeight
+                        vw, vh, videoWidth, videoHeight, settings.displayMode
                     )
                 }
 
                 is GestureEffect.Pan -> {
                     if (vw <= 0f || vh <= 0f) continue
                     viewport = panViewport(
-                        viewport, effect.dx, effect.dy, vw, vh, videoWidth, videoHeight
+                        viewport, effect.dx, effect.dy, vw, vh, videoWidth, videoHeight,
+                        settings.displayMode
                     )
                 }
             }
@@ -368,6 +469,7 @@ fun ConnectionScreen(
         .onSizeChanged { viewSize = it }
         .pointerInteropFilter { event ->
             if (!connected) return@pointerInteropFilter false
+            markUserActivity()
             val action = event.actionMasked
             if (action == MotionEvent.ACTION_SCROLL) {
                 if (controlEnabled && controlReady) {
@@ -409,6 +511,10 @@ fun ConnectionScreen(
 
             if (action == MotionEvent.ACTION_CANCEL) {
                 gestureEngine.cancel()
+                if (gestureButtonDown) {
+                    gestureButtonDown = false
+                    if (controlReady) sendControl(controlMouseButton("left", "up"))
+                }
                 return@pointerInteropFilter true
             }
 
@@ -427,12 +533,21 @@ fun ConnectionScreen(
                     )
                 }
             }
+            val axes = viewportPanAxes(
+                viewport,
+                viewSize.width.toFloat(),
+                viewSize.height.toFloat(),
+                videoWidth,
+                videoHeight,
+                settings.displayMode
+            )
             val effects = gestureEngine.update(
                 samples = samples,
                 nowMs = event.eventTime,
                 controlEnabled = controlEnabled,
                 touchMode = settings.touchMode,
-                canPanViewport = viewport.isZoomed
+                panX = axes.x,
+                panY = axes.y
             )
             handleEffects(effects)
             true
@@ -442,8 +557,11 @@ fun ConnectionScreen(
         // --- Видео: SurfaceViewRenderer + аппаратный декодер WebRTC ---
         AndroidView(
             factory = { ctx ->
-                SurfaceViewRenderer(ctx).apply {
+                val renderer = SurfaceViewRenderer(ctx).apply {
                     init(WebRtcEngine.eglContext(ctx), null)
+                    // Все режимы (Fit/Fill/Stretch) рисуем через FIT и
+                    // масштабируем сам View; так Fill/Stretch используют одну
+                    // и ту же карту координат и умеют панорамироваться.
                     setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                     setEnableHardwareScaler(true)
                     setMirror(false)
@@ -452,20 +570,34 @@ fun ConnectionScreen(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
-                    attachRenderer(this)
                 }
+                val sink = CountingVideoSink(renderer, renderTracker)
+                renderHolder.renderer = renderer
+                renderHolder.sink = sink
+                attachRenderer(sink)
+                renderer
             },
             update = { renderer ->
                 renderer.setKeepScreenOn(true)
+                val base = displayBaseScale(
+                    viewSize.width.toFloat(),
+                    viewSize.height.toFloat(),
+                    videoWidth,
+                    videoHeight,
+                    settings.displayMode
+                )
                 // SurfaceView — отдельная поверхность, поэтому масштаб/сдвиг
                 // применяем к самому View (пивот по умолчанию — центр).
-                renderer.scaleX = viewport.scale
-                renderer.scaleY = viewport.scale
+                renderer.scaleX = base.x * viewport.scale
+                renderer.scaleY = base.y * viewport.scale
                 renderer.translationX = viewport.offsetX
                 renderer.translationY = viewport.offsetY
             },
             onRelease = { renderer ->
-                detachRenderer(renderer)
+                val sink = renderHolder.sink
+                if (sink != null) detachRenderer(sink) else detachRenderer(renderer)
+                renderHolder.sink = null
+                renderHolder.renderer = null
                 runCatching { renderer.release() }
             },
             modifier = Modifier.fillMaxSize()
@@ -473,21 +605,6 @@ fun ConnectionScreen(
 
         // --- Сенсорный слой: жесты управления поверх видео ---
         Box(touchModifier)
-
-        // --- Локальный курсор: показывает, куда ушёл последний mouse_move ---
-        val cursor = cursorPos
-        if (connected && cursor != null && viewSize != IntSize.Zero) {
-            Canvas(Modifier.fillMaxSize()) {
-                val point = mapNormalizedToViewWithViewport(
-                    cursor, size.width, size.height, videoWidth, videoHeight, viewport
-                ) ?: return@Canvas
-                val center = Offset(point.x, point.y)
-                val radius = 9.dp.toPx()
-                drawCircle(Color.Black.copy(alpha = 0.35f), radius + 2.dp.toPx(), center)
-                drawCircle(Color.White.copy(alpha = 0.92f), radius, center, style = Stroke(2.2.dp.toPx()))
-                drawCircle(Color.White.copy(alpha = 0.95f), 2.8.dp.toPx(), center)
-            }
-        }
 
         // --- Экран ожидания/переподключения/ошибки ---
         if (!connected) {
@@ -497,7 +614,7 @@ fun ConnectionScreen(
         // --- Плашка «трансляция приостановлена на компьютере» ---
         val pausedByHost = connectedState?.paused == true
         AnimatedVisibility(
-            visible = pausedByHost && !showSettings,
+            visible = pausedByHost && !showSettings && (!connected || hudVisible),
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(180)),
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 78.dp)
@@ -513,92 +630,134 @@ fun ConnectionScreen(
             }
         }
 
-        // --- Верхняя панель: назад, имя компьютера, статистика, настройки ---
-        // Прозрачный блокиратор: тапы по имени компьютера/фону шапки не должны
-        // проваливаться в удалённый рабочий стол.
-        Box(
-            Modifier
-                .align(Alignment.TopStart)
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .height(76.dp)
-                .pointerInteropFilter { true }
-        )
-        Row(
-            Modifier.align(Alignment.TopStart).fillMaxWidth().statusBarsPadding().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        // --- Верхняя панель HUD (скрывается по бездействию и кнопкой) ---
+        val showTopBar = !connected || hudVisible
+        if (showTopBar) {
+            // Прозрачный блокиратор: тапы по имени компьютера/фону шапки не должны
+            // проваливаться в удалённый рабочий стол.
             Box(
-                Modifier.size(42.dp)
-                    .clip(CircleShape)
-                    .background(ControlBarGlass)
-                    .border(
-                        1.dp,
-                        Brush.linearGradient(listOf(Color(0x99C4D1FF), Color(0x66806BFF))),
-                        CircleShape
-                    )
-                    .pressable(onClick = ::closeConnection),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад", tint = Color.White)
-            }
-            Spacer(Modifier.width(10.dp))
-            GlassCard(Modifier.weight(1f, fill = false), 18.dp) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 7.dp)) {
-                    Text(
-                        session.computer.name,
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        connectionHeadline(state),
-                        color = connectionColor(state),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            Spacer(Modifier.width(8.dp))
-            TopRoundButton(
-                label = "i",
-                active = settings.statsVisible,
-                onClick = {
-                    onViewerSettingsChange(settings.copy(statsVisible = !settings.statsVisible))
-                }
+                Modifier
+                    .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(76.dp)
+                    .pointerInteropFilter {
+                        markUserActivity()
+                        true
+                    }
             )
-            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier.align(Alignment.TopStart).fillMaxWidth().statusBarsPadding().padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier.size(42.dp)
+                        .clip(CircleShape)
+                        .background(ControlBarGlass)
+                        .border(
+                            1.dp,
+                            Brush.linearGradient(listOf(Color(0x99C4D1FF), Color(0x66806BFF))),
+                            CircleShape
+                        )
+                        .pressable(onClick = {
+                            markUserActivity()
+                            closeConnection()
+                        }),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад", tint = Color.White)
+                }
+                Spacer(Modifier.width(10.dp))
+                GlassCard(Modifier.weight(1f, fill = false), 18.dp) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 7.dp)) {
+                        Text(
+                            session.computer.name,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            connectionHeadline(state),
+                            color = connectionColor(state),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                TopRoundButton(
+                    label = "i",
+                    active = settings.statsVisible,
+                    onClick = {
+                        markUserActivity()
+                        onViewerSettingsChange(settings.copy(statsVisible = !settings.statsVisible))
+                    }
+                )
+                Spacer(Modifier.width(8.dp))
+                TopRoundButton(
+                    label = "⚙",
+                    active = showSettings,
+                    onClick = {
+                        markUserActivity()
+                        showSettings = true
+                    }
+                )
+                if (connected) {
+                    Spacer(Modifier.width(8.dp))
+                    TopRoundButton(
+                        label = "▾",
+                        active = false,
+                        onClick = {
+                            toggleHud()
+                        }
+                    )
+                }
+            }
+        } else if (connected) {
+            // Та же кнопка в той же позиции (top-end), что и в верхней панели:
+            // повторное нажатие возвращает HUD.
             TopRoundButton(
-                label = "⚙",
-                active = showSettings,
-                onClick = { showSettings = true }
+                label = "▸",
+                active = true,
+                onClick = { toggleHud() },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
             )
         }
 
-        if (settings.statsVisible && connectedState != null && !showSettings) {
+        if (settings.statsVisible && connectedState != null && !showSettings && (!connected || hudVisible)) {
             StreamStatsOverlay(
                 state = connectedState,
+                renderFps = renderFps,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(top = 76.dp, end = 12.dp)
-                    .pointerInteropFilter { true }
+                    .pointerInteropFilter {
+                        markUserActivity()
+                        true
+                    }
             )
         }
 
-        // --- Нижняя панель управления (только при активном соединении) ---
-        if (connected) {
+        // --- Нижняя панель управления (только при активном соединении и HUD) ---
+        if (connected && hudVisible) {
             Box(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                 contentAlignment = Alignment.BottomCenter
             ) {
             // Блокиратор фона панели: клики между чипами и по подсказке не
             // должны нажимать на удалённый рабочий стол под панелью.
-            Box(Modifier.matchParentSize().pointerInteropFilter { true })
+            Box(Modifier.matchParentSize().pointerInteropFilter {
+                markUserActivity()
+                true
+            })
             Column(
                 Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
                     .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -632,19 +791,15 @@ fun ConnectionScreen(
                             active = controlEnabled,
                             enabled = true,
                             onClick = {
+                                markUserActivity()
                                 val next = !controlEnabled
-                                controlEnabled = next
                                 longPressTimer.job?.cancel()
                                 gestureEngine.cancel()
                                 if (!next) {
-                                    if (leftButtonDown) {
-                                        leftButtonDown = false
-                                        if (controlReady) {
-                                            sendControl(controlMouseButton("left", "up"))
-                                        }
-                                    }
+                                    releaseHeldButtons(controlReady)
                                     keyboardOpen = false
                                 }
+                                controlEnabled = next
                             }
                         )
                         AnimatedVisibility(
@@ -658,6 +813,7 @@ fun ConnectionScreen(
                                     active = settings.touchMode == TouchMode.Cursor,
                                     enabled = controlReady,
                                     onClick = {
+                                        markUserActivity()
                                         val nextMode = if (settings.touchMode == TouchMode.Direct) {
                                             TouchMode.Cursor
                                         } else {
@@ -665,6 +821,7 @@ fun ConnectionScreen(
                                         }
                                         longPressTimer.job?.cancel()
                                         gestureEngine.cancel()
+                                        releaseHeldButtons(controlReady)
                                         onViewerSettingsChange(
                                             settings.copy(touchMode = nextMode)
                                         )
@@ -675,12 +832,15 @@ fun ConnectionScreen(
                                     active = leftButtonDown,
                                     enabled = controlReady,
                                     onClick = {
+                                        markUserActivity()
                                         if (leftButtonDown) {
                                             leftButtonDown = false
+                                            gestureButtonDown = false
                                             sendControl(controlMouseButton("left", "up"))
                                         } else {
-                                            val p = cursorPos
-                                            sendControl(controlMouseButton("left", "down", p?.x, p?.y))
+                                            // Без координат: кнопка зажимается в текущей
+                                            // позиции настоящего курсора Windows.
+                                            sendControl(controlMouseButton("left", "down"))
                                             leftButtonDown = true
                                         }
                                     }
@@ -690,6 +850,7 @@ fun ConnectionScreen(
                                     active = keyboardOpen,
                                     enabled = controlReady,
                                     onClick = {
+                                        markUserActivity()
                                         if (keyboardOpen) {
                                             keyboardOpen = false
                                         } else {
@@ -705,7 +866,10 @@ fun ConnectionScreen(
                                 text = "${"%.1f".format(viewport.scale)}× · Сброс",
                                 active = true,
                                 enabled = true,
-                                onClick = { viewport = ViewportTransform() }
+                                onClick = {
+                                    markUserActivity()
+                                    viewport = ViewportTransform()
+                                }
                             )
                         }
                     }
@@ -713,9 +877,9 @@ fun ConnectionScreen(
                 if (controlEnabled && controlReady && !keyboardOpen) {
                     Text(
                         if (settings.touchMode == TouchMode.Cursor) {
-                            "Свайп — курсор · тап — ЛКМ · удержание — ПКМ · 2 пальца — прокрутка/масштаб"
+                            "Свайп — курсор · тап — ЛКМ · 2 пальца тап — ПКМ · удержание + свайп — перетаскивание"
                         } else {
-                            "Тап — клик · удержание — ПКМ · 2 пальца — прокрутка/масштаб · 3 — средняя кнопка"
+                            "Тап — ЛКМ · удержание — ПКМ · 2 пальца тап — ПКМ · 2 пальца — прокрутка/масштаб · 3 — средняя кнопка"
                         },
                         color = Muted.copy(alpha = 0.85f),
                         fontSize = 11.sp,
@@ -752,6 +916,10 @@ fun ConnectionScreen(
             ) {
                 StreamSettingsSheet(
                     settings = settings,
+                    actualFps = connectedState?.targetFps,
+                    actualWidth = connectedState?.videoWidth,
+                    actualHeight = connectedState?.videoHeight,
+                    displayRefreshRate = displayRefreshRate,
                     onSettingsChange = onViewerSettingsChange,
                     onDismiss = { showSettings = false }
                 )
@@ -761,10 +929,15 @@ fun ConnectionScreen(
 }
 
 @Composable
-private fun TopRoundButton(label: String, active: Boolean, onClick: () -> Unit) {
+private fun TopRoundButton(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val shape = CircleShape
     Box(
-        Modifier
+        modifier
             .size(42.dp)
             .clip(shape)
             .background(if (active) Color(0xCC5B8CFF) else ControlBarGlass)
@@ -794,15 +967,20 @@ private fun TopRoundButton(label: String, active: Boolean, onClick: () -> Unit) 
 @Composable
 private fun StreamStatsOverlay(
     state: ConnectionState.Connected,
+    renderFps: Int?,
     modifier: Modifier = Modifier
 ) {
     val rows = buildList {
         add("Разрешение" to "${state.videoWidth ?: "—"}×${state.videoHeight ?: "—"}")
-        val fpsText = buildString {
-            append(state.fps?.toString() ?: "—")
-            if (state.targetFps != null) append(" / ${state.targetFps}")
-        }
-        add("FPS (факт / цель)" to fpsText)
+        add(
+            "FPS Capture / Encode (ПК)" to
+                "${state.captureFps?.toString() ?: "—"} / ${state.encodeFps?.toString() ?: "—"}"
+        )
+        add(
+            "FPS Receive / Render / Цель" to
+                "${state.fps?.toString() ?: "—"} / ${renderFps?.toString() ?: "—"} / " +
+                (state.targetFps?.toString() ?: "—")
+        )
         val bitrateText = buildString {
             append(state.bitrateKbps?.let { formatBitrate(it) } ?: "—")
             if (state.targetBitrateKbps != null) {
@@ -811,10 +989,14 @@ private fun StreamStatsOverlay(
         }
         add("Битрейт (факт / цель)" to bitrateText)
         add("Задержка (RTT)" to (state.pingMs?.let { "$it мс" } ?: "—"))
+        val lossText = buildString {
+            append(state.packetsLost?.toString() ?: "—")
+            state.packetLossPercent?.let { append(" ($it%)") }
+        }
+        add("Потеря пакетов" to lossText)
         add("Джиттер" to (state.jitterMs?.let { "$it мс" } ?: "—"))
         add("Декодировано кадров" to (state.framesDecoded?.toString() ?: "—"))
         add("Пропущено кадров" to (state.framesDropped?.toString() ?: "—"))
-        add("Потеряно пакетов" to (state.packetsLost?.toString() ?: "—"))
         add("Кодек" to (state.codec ?: "—"))
         val encoderText = when {
             state.encoder == null -> "—"
@@ -860,6 +1042,10 @@ private fun StreamStatsOverlay(
 @Composable
 private fun StreamSettingsSheet(
     settings: ViewerSettings,
+    actualFps: Int?,
+    actualWidth: Int?,
+    actualHeight: Int?,
+    displayRefreshRate: Float,
     onSettingsChange: (ViewerSettings) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -867,6 +1053,8 @@ private fun StreamSettingsSheet(
     var draftBitrate by remember(stream.manualBitrateMbps, stream.autoBitrate) {
         mutableStateOf(stream.manualBitrateMbps)
     }
+    var draftCustomWidth by remember { mutableStateOf(stream.customWidth.toString()) }
+    var draftCustomHeight by remember { mutableStateOf(stream.customHeight.toString()) }
     Column(
         Modifier
             .fillMaxWidth()
@@ -876,7 +1064,7 @@ private fun StreamSettingsSheet(
             .padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Качество трансляции", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Настройки трансляции", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Text(
             "Изменения применяются на лету и сохраняются на устройстве.",
             color = Muted,
@@ -885,12 +1073,54 @@ private fun StreamSettingsSheet(
 
         SettingsLabel("Частота кадров")
         SegmentedOptions(
-            options = listOf(30 to "30 FPS", 60 to "60 FPS"),
-            selected = if (stream.fps >= 45) 60 else 30,
+            options = listOf(
+                0 to "Авто",
+                30 to "30 FPS",
+                60 to "60 FPS",
+                90 to "90 FPS",
+                120 to "120 FPS"
+            ),
+            selected = when (stream.fps) {
+                0 -> 0
+                in 1..44 -> 30
+                in 45..74 -> 60
+                in 75..104 -> 90
+                else -> 120
+            },
             onSelect = { fps ->
                 onSettingsChange(settings.copy(stream = stream.copy(fps = fps)))
             }
         )
+        val requestedFps = if (stream.fps == 0) null else stream.fps
+        when {
+            stream.fps == 0 ->
+                Text(
+                    "Авто: Host выбирает безопасный целевой FPS (60); фактическая частота зависит от дисплея, захвата и сети.",
+                    color = Muted,
+                    fontSize = 11.5.sp
+                )
+            actualFps != null && requestedFps != null && actualFps != requestedFps ->
+                Text(
+                    "Запрошено $requestedFps FPS, Host использует ближайшее поддерживаемое: $actualFps FPS.",
+                    color = Color(0xFFFFD9A0),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            requestedFps != null && displayRefreshRate > 0f &&
+                requestedFps > displayRefreshRate + 2f ->
+                Text(
+                    "Экран устройства: ${displayRefreshRate.roundToInt()} Гц — $requestedFps FPS могут быть недоступны; фактический FPS ограничен дисплеем/декодером и сетью (смотрите статистику).",
+                    color = Color(0xFFFFD9A0),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            else ->
+                Text(
+                    "Целевой FPS. Если 90/120 FPS не поддерживаются дисплеем, кодировщиком или декодером Android, фактические значения будут ниже — смотрите статистику.",
+                    color = Muted,
+                    fontSize = 11.5.sp
+                )
+        }
 
         SettingsLabel("Приоритет")
         SegmentedOptions(
@@ -918,6 +1148,74 @@ private fun StreamSettingsSheet(
                 onSettingsChange(settings.copy(stream = stream.copy(resolution = resolution)))
             }
         )
+        if (actualWidth != null && actualHeight != null && actualWidth > 0 && actualHeight > 0) {
+            Text(
+                "Фактическое разрешение потока: $actualWidth×$actualHeight",
+                color = Color(0xFFB8C7FF),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+        if (stream.resolution == StreamResolution.Custom) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                NumberField(
+                    label = "Ширина",
+                    value = draftCustomWidth,
+                    modifier = Modifier.weight(1f),
+                    onValueChange = { raw ->
+                        draftCustomWidth = raw.filter { it.isDigit() }.take(4)
+                        draftCustomWidth.toIntOrNull()?.let { parsed ->
+                            if (parsed in 160..7680) {
+                                onSettingsChange(
+                                    settings.copy(
+                                        stream = stream.copy(
+                                            resolution = StreamResolution.Custom,
+                                            customWidth = parsed and 1.inv()
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                Text("×", color = Muted, fontSize = 16.sp)
+                NumberField(
+                    label = "Высота",
+                    value = draftCustomHeight,
+                    modifier = Modifier.weight(1f),
+                    onValueChange = { raw ->
+                        draftCustomHeight = raw.filter { it.isDigit() }.take(4)
+                        draftCustomHeight.toIntOrNull()?.let { parsed ->
+                            if (parsed in 160..4320) {
+                                onSettingsChange(
+                                    settings.copy(
+                                        stream = stream.copy(
+                                            resolution = StreamResolution.Custom,
+                                            customHeight = parsed and 1.inv()
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+            }
+            Text(
+                "Пользовательское разрешение: чётные значения, 160–7680 × 160–4320. Host не увеличивает изображение выше разрешения рабочего стола; фактическое значение — в статистике.",
+                color = Muted,
+                fontSize = 11.5.sp
+            )
+        } else {
+            Text(
+                "Host масштабирует захват с сохранением пропорций и никогда не апскейлит выше рабочего стола; фактическое разрешение — в статистике.",
+                color = Muted,
+                fontSize = 11.5.sp
+            )
+        }
 
         SettingsLabel("Битрейт")
         SegmentedOptions(
@@ -973,6 +1271,43 @@ private fun StreamSettingsSheet(
                 onSettingsChange(settings.copy(orientation = orientation))
             }
         )
+        Text(
+            "Авто: при подключении экран переводится в горизонтальную ориентацию, после закрытия возвращается обычная ориентация приложения.",
+            color = Muted,
+            fontSize = 11.5.sp
+        )
+
+        SettingsLabel("Режим отображения")
+        SegmentedOptions(
+            options = DisplayMode.values().map { it to it.title },
+            selected = settings.displayMode,
+            onSelect = { mode ->
+                onSettingsChange(settings.copy(displayMode = mode))
+            }
+        )
+        Text(
+            when (settings.displayMode) {
+                DisplayMode.Fit -> "Fit: весь рабочий стол целиком, с чёрными полями при несовпадении пропорций."
+                DisplayMode.Fill -> "Fill: заполняет экран телефона с сохранением пропорций; края обрезаются, их можно дотянуть панорамой/зумом."
+                DisplayMode.Stretch -> "Stretch: растягивает изображение на весь экран без сохранения пропорций."
+            },
+            color = Muted,
+            fontSize = 11.5.sp
+        )
+
+        SettingsLabel("Полноэкранный режим")
+        SegmentedOptions(
+            options = listOf(true to "Fullscreen", false to "С панелями"),
+            selected = settings.fullscreen,
+            onSelect = { fullscreen ->
+                onSettingsChange(settings.copy(fullscreen = fullscreen))
+            }
+        )
+        Text(
+            "Fullscreen скрывает системные панели Android и максимально использует площадь экрана. HUD автоматически скрывается через 3 секунды бездействия; кнопка ▾/▸ скрывает и возвращает его, любое касание также показывает HUD.",
+            color = Muted,
+            fontSize = 11.5.sp
+        )
 
         SettingsLabel("Режим управления")
         SegmentedOptions(
@@ -984,9 +1319,9 @@ private fun StreamSettingsSheet(
         )
         Text(
             if (settings.touchMode == TouchMode.Cursor) {
-                "Курсор: свайп двигает курсор (как тачпад), тап — ЛКМ, удержание — ПКМ."
+                "Курсор (по умолчанию): касание/свайп перемещает настоящий курсор Windows точно в точку касания; тап — ЛКМ, два пальца тап — ПКМ, удержание и свайп — перетаскивание. Два пальца: щипок — масштаб, свободные оси — панорама/прокрутка."
             } else {
-                "Касание: тап — ЛКМ в точке, удержание — ПКМ. Два пальца масштабируют и панорамируют."
+                "Касание: тап — ЛКМ в точке, удержание — ПКМ, два пальца тап — ПКМ, три пальца — средняя кнопка. Два пальца: щипок — масштаб, свободные оси — панорама/прокрутка."
             },
             color = Muted,
             fontSize = 11.5.sp
@@ -995,6 +1330,35 @@ private fun StreamSettingsSheet(
         Spacer(Modifier.size(4.dp))
         GlassButton(text = "Готово", onClick = onDismiss)
     }
+}
+
+@Composable
+private fun NumberField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        singleLine = true,
+        textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+        cursorBrush = SolidColor(Accent),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        decorationBox = { inner ->
+            Box(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x33FFFFFF)).padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                if (value.isEmpty()) {
+                    Text(label, color = Muted, fontSize = 13.sp)
+                }
+                inner()
+            }
+        }
+    )
 }
 
 @Composable

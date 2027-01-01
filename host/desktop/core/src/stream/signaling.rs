@@ -202,6 +202,25 @@ pub fn stream_details(
     })
 }
 
+/// Periodic Host-side capture/encode metrics; sent alongside `stream_state`
+/// without changing connection state.
+pub fn stream_stats_payload(
+    capture_fps: f32,
+    encode_fps: f32,
+    bitrate_kbps: u32,
+    dropped: u64,
+) -> Value {
+    let capture = (capture_fps as f64 * 10.0).round() / 10.0;
+    let encode = (encode_fps as f64 * 10.0).round() / 10.0;
+    json!({
+        "type": "stream_stats",
+        "capture_fps": capture,
+        "encode_fps": encode,
+        "bitrate_kbps": bitrate_kbps,
+        "dropped": dropped,
+    })
+}
+
 pub fn error_payload(code: &str, message: &str) -> Value {
     json!({ "type": "error", "code": code, "message": message })
 }
@@ -300,6 +319,12 @@ mod tests {
         assert_eq!(payload["width"], 1920);
         assert_eq!(payload["bitrate_kbps"], 6000);
         assert_eq!(payload["hardware"], true);
+
+        let stats = stream_stats_payload(59.94, 58.0, 6000, 2);
+        assert_eq!(stats["type"], "stream_stats");
+        assert_eq!(stats["capture_fps"], 59.9);
+        assert_eq!(stats["encode_fps"], 58.0);
+        assert_eq!(stats["dropped"], 2);
     }
 
     #[test]

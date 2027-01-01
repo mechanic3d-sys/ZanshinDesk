@@ -26,11 +26,18 @@ sealed interface ConnectionState {
         val framesDropped: Long? = null,
         val jitterMs: Int? = null,
         val packetsLost: Long? = null,
+        val packetLossPercent: Int? = null,
         val codec: String? = null,
         val targetFps: Int? = null,
         val targetBitrateKbps: Int? = null,
         val encoder: String? = null,
-        val hardware: Boolean? = null
+        val hardware: Boolean? = null,
+        /** Host-side DXGI capture rate (updates only when the desktop changes). */
+        val captureFps: Int? = null,
+        /** Host-side encoder submissions per second. */
+        val encodeFps: Int? = null,
+        /** Renderer frames presented on Android. */
+        val renderFps: Int? = null
     ) : ConnectionState
 
     /** Сессия была создана, но связь прервалась — идёт автоматическое переподключение. */

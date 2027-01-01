@@ -18,18 +18,20 @@ data class GestureConfig(
     val palmSizePx: Float = Float.MAX_VALUE,
     val pinchSlopPx: Float = 24f,
     val wheelStepPx: Float = 48f,
-    val cursorGain: Float = 1f
+    @Suppress("unused") val cursorGain: Float = 1f
 )
 
 sealed interface GestureEffect {
-    /** Relative cursor motion in view pixels (cursor mode). */
-    data class CursorMove(val dx: Float, val dy: Float) : GestureEffect
+    /** Absolute pointer position in view pixels (Cursor mode moves the Windows cursor). */
+    data class PointerMove(val x: Float, val y: Float) : GestureEffect
 
-    /** Absolute click in view coordinates (touch/direct mode). */
+    /** Absolute click in view coordinates (touch/direct mode and cursor-mode taps). */
     data class Tap(val x: Float, val y: Float, val button: String = "left") : GestureEffect
 
-    /** Click at the current remote cursor position (cursor mode). */
-    data class ClickAtCursor(val button: String = "left") : GestureEffect
+    /** Begin holding a mouse button (Cursor mode long-press drag). */
+    data class ButtonDown(val x: Float, val y: Float, val button: String = "left") : GestureEffect
+
+    data class ButtonUp(val button: String = "left") : GestureEffect
 
     data class Wheel(val notches: Int) : GestureEffect
 
@@ -42,21 +44,21 @@ sealed interface GestureEffect {
  * Pure gesture state machine for the remote desktop overlay.
  *
  * Design rules:
- *  - a two-finger gesture never turns into a click (and cancels a pending
- *    single-finger tap immediately);
- *  - pinch zoom wins over two-finger pan/wheel; two-finger drag pans the zoomed
- *    viewport, and at 1x it scrolls the remote desktop wheel;
- *  - a single-finger drag in Cursor mode moves the remote cursor; in Direct
- *    mode it pans only a zoomed viewport, otherwise it is ignored (no clicks);
- *  - tap is emitted only on release if movement stayed under `tapSlopPx`;
- *  - long press emits a right click once and suppresses the following tap;
+ *  - coordinates are absolute view coordinates transformed by the UI through the
+ *    current display mode (Fit/Fill/Stretch), viewport zoom and pan;
+ *  - Cursor mode: one finger moves the real Windows cursor, a tap is a left
+ *    click, holding still starts a held left-button drag (move, then release),
+ *    two-finger tap is a right click, pinch zooms, free-axis two-finger drag
+ *    pans the viewport, remaining vertical free-axis drag scrolls the wheel;
+ *  - Touch (Direct) mode: a tap clicks at that point, long press is a right
+ *    click, a drag pans only when the viewport can pan, otherwise it is ignored
+ *    (no accidental clicks while scrolling/zooming);
+ *  - two-finger tap is a right click, three-finger tap is a middle click;
  *  - oversize palm touches are ignored from down to up without blocking other
- *    fingers;
- *  - lifting one finger from a multi-touch gesture never produces a stray
- *    click from the remaining finger.
+ *    fingers; lifting one finger from a multi-touch gesture never emits a click.
  */
 class RemoteGestureEngine(private val config: GestureConfig) {
-    private enum class State { Idle, Pending, CursorDrag, ViewportPan, Blocked, Multi }
+    private enum class State { Idle, Pending, PointerDrag, ViewportPan, Blocked, Multi }
 
     private val active = LinkedHashMap<Int, GesturePointer>()
     private val ignored = HashSet<Int>()
@@ -68,11 +70,15 @@ class RemoteGestureEngine(private val config: GestureConfig) {
     private var lastSingleX = 0f
     private var lastSingleY = 0f
     private var gestureControl = false
-    private var gestureTouchMode = TouchMode.Direct
-    private var gestureCanPan = false
+    private var gestureTouchMode = TouchMode.Cursor
+    private var gesturePanX = false
+    private var gesturePanY = false
     private var longPressFired = false
+    private var heldButton: String? = null
 
     private var residual = false
+    private var residualStartX = 0f
+    private var residualStartY = 0f
     private var maxPointers = 0
     private var multiMoved = false
     private var multiStartTime = 0L
@@ -86,15 +92,17 @@ class RemoteGestureEngine(private val config: GestureConfig) {
     private var wheelAccum = 0f
 
     /**
-     * Feeds the complete set of currently pressed pointers. `canPanViewport`
-     * should be true when the video is already zoomed beyond 1x.
+     * Feeds the complete set of currently pressed pointers. `panX`/`panY`
+     * describe which axes of the current viewport can actually move, so
+     * two-finger drags pan only where content overflows and otherwise scroll.
      */
     fun update(
         samples: List<GesturePointer>,
         nowMs: Long,
         controlEnabled: Boolean,
         touchMode: TouchMode,
-        canPanViewport: Boolean
+        panX: Boolean = false,
+        panY: Boolean = false
     ): List<GestureEffect> {
         val effects = ArrayList<GestureEffect>()
         val presentIds = HashSet<Int>(samples.size)
@@ -125,32 +133,38 @@ class RemoteGestureEngine(private val config: GestureConfig) {
 
         if (state != State.Multi) {
             if (newCount >= 2) {
-                beginMulti(current.values, nowMs, controlEnabled, touchMode, canPanViewport)
+                beginMulti(current.values, nowMs, controlEnabled, touchMode, panX, panY)
                 replaceActive(current)
                 return effects
             }
             // Exactly one accepted pointer.
             val pointer = current.values.first()
             if (prevCount == 0 || active.keys.first() != pointer.id) {
-                beginSingle(pointer, nowMs, controlEnabled, touchMode, canPanViewport)
+                beginSingle(pointer, nowMs, controlEnabled, touchMode, panX, panY)
                 replaceActive(current)
+                // Cursor mode: even a simple touch immediately moves the real
+                // Windows cursor to the touched point (absolute mapping); a
+                // release without movement then clicks at that same point.
+                if (controlEnabled && touchMode == TouchMode.Cursor) {
+                    effects.add(GestureEffect.PointerMove(pointer.x, pointer.y))
+                }
                 return effects
             }
             when (state) {
                 State.Pending -> handlePendingMove(
-                    pointer, controlEnabled, touchMode, canPanViewport, effects
+                    pointer, controlEnabled, touchMode, effects
                 )
 
-                State.CursorDrag -> {
-                    val dx = (pointer.x - lastSingleX) * config.cursorGain
-                    val dy = (pointer.y - lastSingleY) * config.cursorGain
-                    if (dx != 0f || dy != 0f) effects.add(GestureEffect.CursorMove(dx, dy))
+                State.PointerDrag -> {
+                    if (pointer.x != lastSingleX || pointer.y != lastSingleY) {
+                        effects.add(GestureEffect.PointerMove(pointer.x, pointer.y))
+                    }
                 }
 
                 State.ViewportPan -> {
                     val dx = pointer.x - lastSingleX
                     val dy = pointer.y - lastSingleY
-                    if (dx != 0f || dy != 0f) effects.add(GestureEffect.Pan(dx, dy))
+                    addPan(dx, dy, effects)
                 }
 
                 State.Blocked -> Unit
@@ -170,6 +184,8 @@ class RemoteGestureEngine(private val config: GestureConfig) {
             val pointer = current.values.first()
             lastSingleX = pointer.x
             lastSingleY = pointer.y
+            residualStartX = pointer.x
+            residualStartY = pointer.y
             lastCx = pointer.x
             lastCy = pointer.y
             lastDistance = 0f
@@ -183,12 +199,14 @@ class RemoteGestureEngine(private val config: GestureConfig) {
             if (newCount >= 2) {
                 residual = false
                 maxPointers = max(maxPointers, newCount)
-                resetMultiBaseline(current.values, resetGestureStart = true)
+                resetMultiBaseline(current.values, resetGestureStart = false)
             } else {
                 residual = true
                 val pointer = current.values.first()
                 lastSingleX = pointer.x
                 lastSingleY = pointer.y
+                residualStartX = pointer.x
+                residualStartY = pointer.y
             }
             replaceActive(current)
             return effects
@@ -198,8 +216,13 @@ class RemoteGestureEngine(private val config: GestureConfig) {
             val pointer = current.values.first()
             val dx = pointer.x - lastSingleX
             val dy = pointer.y - lastSingleY
-            if (gestureCanPan || canPanViewport) {
-                if (dx != 0f || dy != 0f) effects.add(GestureEffect.Pan(dx, dy))
+            if (hypot(pointer.x - residualStartX, pointer.y - residualStartY) >
+                config.tapSlopPx
+            ) {
+                multiMoved = true
+            }
+            if (gesturePanX || gesturePanY) {
+                addPan(dx, dy, effects)
             }
             lastSingleX = pointer.x
             lastSingleY = pointer.y
@@ -214,7 +237,8 @@ class RemoteGestureEngine(private val config: GestureConfig) {
 
     /**
      * Called by the UI timer after `longPressMs` when the same single finger is
-     * still down. Returns a right click once if movement is still within slop.
+     * still down. In Cursor mode this starts a held left-button drag; in Touch
+     * mode it emits a right click once.
      */
     fun onLongPress(nowMs: Long): List<GestureEffect> {
         if (state != State.Pending || longPressFired || !gestureControl) return emptyList()
@@ -222,10 +246,12 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         val moved = hypot(lastSingleX - startX, lastSingleY - startY)
         if (moved > config.tapSlopPx) return emptyList()
         longPressFired = true
-        return if (gestureTouchMode == TouchMode.Direct) {
-            listOf(GestureEffect.Tap(startX, startY, "right"))
+        return if (gestureTouchMode == TouchMode.Cursor) {
+            state = State.PointerDrag
+            heldButton = "left"
+            listOf(GestureEffect.ButtonDown(startX, startY, "left"))
         } else {
-            listOf(GestureEffect.ClickAtCursor("right"))
+            listOf(GestureEffect.Tap(startX, startY, "right"))
         }
     }
 
@@ -238,6 +264,7 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         pinching = false
         wheelAccum = 0f
         longPressFired = false
+        heldButton = null
     }
 
     private fun beginSingle(
@@ -245,7 +272,8 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         nowMs: Long,
         controlEnabled: Boolean,
         touchMode: TouchMode,
-        canPanViewport: Boolean
+        panX: Boolean,
+        panY: Boolean
     ) {
         state = State.Pending
         startX = pointer.x
@@ -255,9 +283,13 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         lastSingleY = pointer.y
         gestureControl = controlEnabled
         gestureTouchMode = touchMode
-        gestureCanPan = canPanViewport
+        gesturePanX = panX
+        gesturePanY = panY
         longPressFired = false
+        heldButton = null
         residual = false
+        residualStartX = pointer.x
+        residualStartY = pointer.y
         maxPointers = 1
         multiMoved = false
         pinching = false
@@ -269,25 +301,22 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         pointer: GesturePointer,
         @Suppress("UNUSED_PARAMETER") controlEnabled: Boolean,
         @Suppress("UNUSED_PARAMETER") touchMode: TouchMode,
-        @Suppress("UNUSED_PARAMETER") canPanViewport: Boolean,
         effects: MutableList<GestureEffect>
     ) {
         val moved = hypot(pointer.x - startX, pointer.y - startY)
         if (moved <= config.tapSlopPx && !longPressFired) return
         if (longPressFired) {
+            // The long-press timer already changed the state; this branch is
+            // only a safety net when a move races the timer.
             state = State.Blocked
             return
         }
         if (gestureControl && gestureTouchMode == TouchMode.Cursor) {
-            state = State.CursorDrag
-            val dx = (pointer.x - lastSingleX) * config.cursorGain
-            val dy = (pointer.y - lastSingleY) * config.cursorGain
-            if (dx != 0f || dy != 0f) effects.add(GestureEffect.CursorMove(dx, dy))
-        } else if (gestureCanPan) {
+            state = State.PointerDrag
+            effects.add(GestureEffect.PointerMove(pointer.x, pointer.y))
+        } else if (gesturePanX || gesturePanY) {
             state = State.ViewportPan
-            val dx = pointer.x - lastSingleX
-            val dy = pointer.y - lastSingleY
-            if (dx != 0f || dy != 0f) effects.add(GestureEffect.Pan(dx, dy))
+            addPan(pointer.x - lastSingleX, pointer.y - lastSingleY, effects)
         } else {
             state = State.Blocked
         }
@@ -298,7 +327,8 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         nowMs: Long,
         controlEnabled: Boolean,
         touchMode: TouchMode,
-        canPanViewport: Boolean
+        panX: Boolean,
+        panY: Boolean
     ) {
         state = State.Multi
         residual = false
@@ -306,11 +336,13 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         pinching = false
         wheelAccum = 0f
         longPressFired = false
+        heldButton = null
         maxPointers = pointers.size
         multiStartTime = nowMs
         gestureControl = controlEnabled
         gestureTouchMode = touchMode
-        gestureCanPan = canPanViewport
+        gesturePanX = panX
+        gesturePanY = panY
         resetMultiBaseline(pointers, resetGestureStart = true)
     }
 
@@ -356,22 +388,10 @@ class RemoteGestureEngine(private val config: GestureConfig) {
             if (abs(factor - 1f) > 0.0005f) {
                 effects.add(GestureEffect.Zoom(factor, cx, cy))
             }
-            if (dx != 0f || dy != 0f) effects.add(GestureEffect.Pan(dx, dy))
+            if (dx != 0f || dy != 0f) addPan(dx, dy, effects, allowWheel = false)
             multiMoved = true
-        } else if (gestureCanPan) {
-            if (dx != 0f || dy != 0f) effects.add(GestureEffect.Pan(dx, dy))
-            if (hypot(cx - multiStartCx, cy - multiStartCy) > config.tapSlopPx) {
-                multiMoved = true
-            }
-        } else if (gestureControl) {
-            wheelAccum += dy
-            if (config.wheelStepPx > 0f) {
-                val notches = (wheelAccum / config.wheelStepPx).toInt()
-                if (notches != 0) {
-                    wheelAccum -= notches * config.wheelStepPx
-                    effects.add(GestureEffect.Wheel(notches))
-                }
-            }
+        } else {
+            if (dx != 0f || dy != 0f) addPan(dx, dy, effects)
             if (hypot(cx - multiStartCx, cy - multiStartCy) > config.tapSlopPx) {
                 multiMoved = true
             }
@@ -382,22 +402,55 @@ class RemoteGestureEngine(private val config: GestureConfig) {
         lastDistance = distance
     }
 
+    /**
+     * Two-finger drag: pan on axes where the viewport overflows; on a free
+     * vertical axis scroll the Windows wheel. This keeps vertical scrolling
+     * available in Fill mode on portrait screens (where only X overflows).
+     */
+    private fun addPan(
+        dx: Float,
+        dy: Float,
+        effects: MutableList<GestureEffect>,
+        allowWheel: Boolean = true
+    ) {
+        val panDx = if (gesturePanX) dx else 0f
+        val panDy = if (gesturePanY) dy else 0f
+        if (panDx != 0f || panDy != 0f) {
+            effects.add(GestureEffect.Pan(panDx, panDy))
+        }
+        if (allowWheel && !gesturePanY && gestureControl && dy != 0f && config.wheelStepPx > 0f) {
+            wheelAccum += dy
+            val notches = (wheelAccum / config.wheelStepPx).toInt()
+            if (notches != 0) {
+                wheelAccum -= notches * config.wheelStepPx
+                effects.add(GestureEffect.Wheel(notches))
+            }
+        }
+    }
+
     private fun finishGesture(nowMs: Long, effects: MutableList<GestureEffect>) {
         when (state) {
             State.Pending -> {
                 if (gestureControl && !longPressFired) {
-                    if (gestureTouchMode == TouchMode.Direct) {
-                        effects.add(GestureEffect.Tap(startX, startY, "left"))
-                    } else {
-                        effects.add(GestureEffect.ClickAtCursor("left"))
-                    }
+                    effects.add(GestureEffect.Tap(startX, startY, "left"))
+                }
+            }
+
+            State.PointerDrag -> {
+                val button = heldButton
+                if (button != null) {
+                    heldButton = null
+                    effects.add(GestureEffect.ButtonUp(button))
                 }
             }
 
             State.Multi -> {
                 val duration = nowMs - multiStartTime
-                if (gestureControl && !multiMoved && maxPointers == 3 && duration <= 650L) {
-                    effects.add(GestureEffect.ClickAtCursor("middle"))
+                if (gestureControl && !multiMoved && duration <= 650L) {
+                    when (maxPointers) {
+                        2 -> effects.add(GestureEffect.Tap(multiStartCx, multiStartCy, "right"))
+                        3 -> effects.add(GestureEffect.Tap(multiStartCx, multiStartCy, "middle"))
+                    }
                 }
             }
 

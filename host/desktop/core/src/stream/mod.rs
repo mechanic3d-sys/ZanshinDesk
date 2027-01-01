@@ -65,7 +65,8 @@ mod manager {
     };
     use super::signaling::{
         self, answer_payload, host_signal_frame, ice_payload, offer_sdp, parse_host_signal,
-        remote_ice_candidate, stream_details, stream_state_payload, HostSignal, StreamState,
+        remote_ice_candidate, stream_details, stream_state_payload, stream_stats_payload,
+        HostSignal, StreamState,
     };
 
     /// Data channel label used for remote input and liveness pings.
@@ -163,6 +164,7 @@ mod manager {
     #[derive(Debug, Clone, Default)]
     struct StatsSnapshot {
         fps: f32,
+        capture_fps: f32,
         bitrate_kbps: u32,
         dropped: u64,
         rtt_ms: Option<u32>,
@@ -612,11 +614,26 @@ mod manager {
                                 ctx.pipeline_error = None;
                                 publish(&status_tx, &ctx, session_id.is_some(), connected, frames_sent);
                             }
-                            Some(PipelineEvent::Stats { fps, bitrate_kbps, dropped }) => {
+                            Some(PipelineEvent::Stats {
+                                fps,
+                                capture_fps,
+                                bitrate_kbps,
+                                dropped,
+                            }) => {
                                 ctx.stats.fps = fps;
+                                ctx.stats.capture_fps = capture_fps;
                                 ctx.stats.bitrate_kbps = bitrate_kbps;
                                 ctx.stats.dropped = dropped;
                                 if connected {
+                                    if let Some(sid) = session_id.as_deref() {
+                                        let payload = stream_stats_payload(
+                                            capture_fps,
+                                            fps,
+                                            bitrate_kbps,
+                                            dropped,
+                                        );
+                                        let _ = send_wrapped(&mut writer, sid, payload).await;
+                                    }
                                     publish(&status_tx, &ctx, session_id.is_some(), true, frames_sent);
                                 }
                             }

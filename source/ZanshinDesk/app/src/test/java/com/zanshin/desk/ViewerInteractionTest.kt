@@ -34,7 +34,7 @@ class ViewerInteractionTest {
         control: Boolean = true,
         mode: TouchMode = TouchMode.Direct,
         zoomed: Boolean = false
-    ) = update(pointers, timeMs, control, mode, zoomed)
+    ) = update(pointers, timeMs, control, mode, panX = zoomed, panY = zoomed)
 
     @Test
     fun streamSettingsJsonMatchesHostProtocol() {
@@ -75,6 +75,126 @@ class ViewerInteractionTest {
         ).normalized()
         assertEquals(120, clamped.fps)
         assertEquals(50, clamped.manualBitrateMbps)
+
+        // fps=0 means Auto and must survive normalization/serialization.
+        val autoFps = StreamSettings(fps = 0).normalized()
+        assertEquals(0, autoFps.fps)
+        val autoFpsObj = Json.parseToJsonElement(streamSettingsJson(autoFps)).jsonObject
+        assertEquals(0, autoFpsObj["fps"]?.jsonPrimitive?.int)
+
+        // Custom resolution serializes its own dimensions (odd values rounded even).
+        val custom = StreamSettings(
+            resolution = StreamResolution.Custom,
+            customWidth = 1441,
+            customHeight = 901
+        ).normalized()
+        val customObj = Json.parseToJsonElement(streamSettingsJson(custom)).jsonObject
+        assertEquals(1440, customObj["max_width"]?.jsonPrimitive?.int)
+        assertEquals(900, customObj["max_height"]?.jsonPrimitive?.int)
+
+        // All explicitly offered resolution/FPS entries are protocol-compatible.
+        for (resolution in StreamResolution.values()) {
+            assertNotNull(streamSettingsJson(StreamSettings(resolution = resolution)))
+        }
+        for (fps in listOf(0, 30, 60, 90, 120)) {
+            assertEquals(fps, StreamSettings(fps = fps).normalized().fps)
+        }
+    }
+
+    @Test
+    fun parsesHostStreamStatsSignal() {
+        val message = parseSignalMessage(
+            """{"type":"stream_stats","capture_fps":59.9,"encode_fps":58.2,"bitrate_kbps":9000,"dropped":3}"""
+        ) as SignalMessage.StreamStats
+        assertEquals(59.9f, message.captureFps ?: 0f, 0.01f)
+        assertEquals(58.2f, message.encodeFps ?: 0f, 0.01f)
+        assertEquals(9000, message.bitrateKbps)
+        assertEquals(3L, message.dropped)
+    }
+
+    @Test
+    fun renderFpsTrackerCountsRendererCallbacks() {
+        val tracker = RenderFpsTracker()
+        tracker.onFrame(1_000)
+        assertNull(tracker.fps(1_200))
+        for (i in 1..29) tracker.onFrame(1_000 + i * 33L)
+        val fps = tracker.fps(1_990)
+        assertNotNull(fps)
+        assertTrue(fps!! in 25..32)
+    }
+
+    @Test
+    fun displayModesMapTouchScaleAndPanCorrectly() {
+        // 16:9 desktop in 1000x1000 portrait view.
+        val fit = displayContentRect(1000f, 1000f, 1920, 1080, DisplayMode.Fit)
+        assertEquals(1000f, fit.width, 0.01f)
+        assertEquals(562.5f, fit.height, 0.01f)
+        val fitScale = displayBaseScale(1000f, 1000f, 1920, 1080, DisplayMode.Fit)
+        assertEquals(1f, fitScale.x, 0.001f)
+        assertEquals(1f, fitScale.y, 0.001f)
+
+        // Portrait view: Fill crops the sides of a landscape desktop.
+        val fill = displayContentRect(1000f, 1000f, 1920, 1080, DisplayMode.Fill)
+        assertEquals(1777.78f, fill.width, 0.01f)
+        assertEquals(1000f, fill.height, 0.01f)
+        val fillScale = displayBaseScale(1000f, 1000f, 1920, 1080, DisplayMode.Fill)
+        assertEquals(1777.78f / 1000f, fillScale.x, 0.001f)
+        assertEquals(1000f / 562.5f, fillScale.y, 0.001f)
+
+        val stretch = displayContentRect(1000f, 1000f, 1920, 1080, DisplayMode.Stretch)
+        assertEquals(1000f, stretch.width, 0.01f)
+        assertEquals(1000f, stretch.height, 0.01f)
+        val stretchScale = displayBaseScale(1000f, 1000f, 1920, 1080, DisplayMode.Stretch)
+        assertEquals(1f, stretchScale.x, 0.001f)
+        assertEquals(1000f / 562.5f, stretchScale.y, 0.001f)
+
+        // Fit rejects letterbox bars; Fill maps the cropped central band.
+        assertNull(
+            mapTouchToNormalizedWithViewport(
+                500f, 10f, 1000f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Fit
+            )
+        )
+        val fillSide = mapTouchToNormalizedWithViewport(
+            10f, 500f, 1000f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Fill
+        )
+        assertNotNull(fillSide)
+        assertTrue(fillSide!!.x > 0.19f && fillSide.x < 0.25f)
+        assertEquals(0.5f, fillSide.y, 0.01f)
+
+        // Landscape-ish view (2400x1000): Fill overflows vertically.
+        val fillLand = displayContentRect(2400f, 1000f, 1920, 1080, DisplayMode.Fill)
+        assertEquals(2400f, fillLand.width, 0.01f)
+        assertEquals(1350f, fillLand.height, 0.01f)
+        val fillTop = mapTouchToNormalizedWithViewport(
+            1200f, 10f, 2400f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Fill
+        )
+        assertNotNull(fillTop)
+        assertEquals(0.5f, fillTop!!.x, 0.01f)
+        assertTrue(fillTop.y > 0.10f && fillTop.y < 0.16f)
+
+        // Fill at 1x can pan vertically on that viewport; Fit at 1x cannot pan.
+        val axesFill = viewportPanAxes(
+            ViewportTransform(), 2400f, 1000f, 1920, 1080, DisplayMode.Fill
+        )
+        assertFalse(axesFill.x)
+        assertTrue(axesFill.y)
+        val pannedFill = panViewport(
+            ViewportTransform(), 0f, 500f, 2400f, 1000f, 1920, 1080, DisplayMode.Fill
+        )
+        assertEquals(175f, pannedFill.offsetY, 0.01f)
+        val axesFit = viewportPanAxes(
+            ViewportTransform(), 2400f, 1000f, 1920, 1080, DisplayMode.Fit
+        )
+        assertFalse(axesFit.x)
+        assertFalse(axesFit.y)
+
+        // Stretch uses the whole view, maps corners to normalized corners.
+        val stretchPoint = mapTouchToNormalizedWithViewport(
+            0f, 0f, 1000f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Stretch
+        )
+        assertNotNull(stretchPoint)
+        assertEquals(0f, stretchPoint!!.x, 0.001f)
+        assertEquals(0f, stretchPoint.y, 0.001f)
     }
 
     @Test
@@ -181,22 +301,28 @@ class ViewerInteractionTest {
     }
 
     @Test
-    fun cursorModeMovesRelativelyAndClicksAtCursor() {
+    fun cursorModeMovesAbsolutelyAndTapsInPlace() {
         val machine = engine()
-        machine.move(listOf(pointer(1, 100f, 100f)), 0, mode = TouchMode.Cursor)
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.PointerMove(100f, 100f)),
+            machine.move(listOf(pointer(1, 100f, 100f)), 0, mode = TouchMode.Cursor)
+        )
         val move = machine.move(listOf(pointer(1, 130f, 115f)), 30, mode = TouchMode.Cursor)
-        assertEquals(listOf<GestureEffect>(GestureEffect.CursorMove(30f, 15f)), move)
+        assertEquals(listOf<GestureEffect>(GestureEffect.PointerMove(130f, 115f)), move)
         assertTrue(machine.move(emptyList(), 80, mode = TouchMode.Cursor).isEmpty())
 
-        machine.move(listOf(pointer(2, 300f, 300f)), 100, mode = TouchMode.Cursor)
         assertEquals(
-            listOf<GestureEffect>(GestureEffect.ClickAtCursor("left")),
+            listOf<GestureEffect>(GestureEffect.PointerMove(300f, 300f)),
+            machine.move(listOf(pointer(2, 300f, 300f)), 100, mode = TouchMode.Cursor)
+        )
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.Tap(300f, 300f, "left")),
             machine.move(emptyList(), 150, mode = TouchMode.Cursor)
         )
     }
 
     @Test
-    fun longPressSendsOneRightClickAndSuppressesTap() {
+    fun longPressInTouchModeRightClicksAndInCursorModeStartsDrag() {
         val machine = engine()
         machine.move(listOf(pointer(1, 200f, 220f)), 0)
         assertTrue(machine.onLongPress(300).isEmpty())
@@ -207,12 +333,23 @@ class ViewerInteractionTest {
         assertTrue(machine.onLongPress(500).isEmpty())
         assertTrue(machine.move(emptyList(), 550).isEmpty())
 
+        // Cursor mode: long press holds the left button; moving drags, release
+        // releases the button exactly once (an immediate release is a click,
+        // not a right click).
         machine.move(listOf(pointer(2, 200f, 220f)), 1000, mode = TouchMode.Cursor)
         assertEquals(
-            listOf<GestureEffect>(GestureEffect.ClickAtCursor("right")),
+            listOf<GestureEffect>(GestureEffect.ButtonDown(200f, 220f, "left")),
             machine.onLongPress(1460)
         )
-        assertTrue(machine.move(emptyList(), 1500, mode = TouchMode.Cursor).isEmpty())
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.PointerMove(260f, 250f)),
+            machine.move(listOf(pointer(2, 260f, 250f)), 1500, mode = TouchMode.Cursor)
+        )
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.ButtonUp("left")),
+            machine.move(emptyList(), 1550, mode = TouchMode.Cursor)
+        )
+        assertTrue(machine.move(emptyList(), 1560, mode = TouchMode.Cursor).isEmpty())
     }
 
     @Test
@@ -257,11 +394,13 @@ class ViewerInteractionTest {
         val machine = engine()
         machine.move(
             listOf(pointer(1, 400f, 500f), pointer(2, 600f, 500f)),
-            0
+            0,
+            zoomed = true
         )
         val effects = machine.move(
             listOf(pointer(1, 350f, 520f), pointer(2, 650f, 520f)),
-            30
+            30,
+            zoomed = true
         )
         assertTrue(effects.any { it is GestureEffect.Zoom })
         assertTrue(effects.any { it is GestureEffect.Pan })
@@ -300,10 +439,12 @@ class ViewerInteractionTest {
         // Stick one finger up first, then the rest.
         assertTrue(machine.move(listOf(pointer(2, 200f, 100f), pointer(3, 150f, 200f)), 40).isEmpty())
         assertTrue(machine.move(listOf(pointer(3, 150f, 200f)), 60).isEmpty())
-        assertEquals(
-            listOf<GestureEffect>(GestureEffect.ClickAtCursor("middle")),
-            machine.move(emptyList(), 80)
-        )
+        val middle = machine.move(emptyList(), 80)
+        assertEquals(1, middle.size)
+        val tap = middle.single() as GestureEffect.Tap
+        assertEquals("middle", tap.button)
+        assertEquals(150f, tap.x, 0.01f)
+        assertEquals(400f / 3f, tap.y, 0.01f)
 
         machine.move(
             listOf(pointer(1, 100f, 100f), pointer(2, 200f, 100f), pointer(3, 150f, 200f)),
@@ -315,6 +456,36 @@ class ViewerInteractionTest {
         )
         assertTrue(moved.isNotEmpty())
         assertTrue(machine.move(emptyList(), 50).isEmpty())
+    }
+
+    @Test
+    fun twoFingerTapIsRightClickAtCentroid() {
+        val machine = engine()
+        machine.move(
+            listOf(pointer(1, 100f, 300f), pointer(2, 500f, 300f)),
+            0,
+            mode = TouchMode.Cursor
+        )
+        assertTrue(machine.move(listOf(pointer(2, 500f, 300f)), 30, mode = TouchMode.Cursor).isEmpty())
+        val click = machine.move(emptyList(), 60, mode = TouchMode.Cursor)
+        assertEquals(listOf<GestureEffect>(GestureEffect.Tap(300f, 300f, "right")), click)
+    }
+
+    @Test
+    fun twoFingerDragPansOnlyAvailableAxisInFillMode() {
+        val machine = engine()
+        machine.move(
+            listOf(pointer(1, 100f, 400f), pointer(2, 300f, 400f)),
+            0,
+            zoomed = true
+        )
+        val effects = machine.move(
+            listOf(pointer(1, 110f, 460f), pointer(2, 310f, 460f)),
+            30,
+            zoomed = true
+        )
+        assertEquals(listOf<GestureEffect>(GestureEffect.Pan(10f, 60f)), effects)
+        assertTrue(machine.move(emptyList(), 70, zoomed = true).isEmpty())
     }
 
     @Test

@@ -20,6 +20,8 @@ class ViewerSettingsStore(context: Context) {
                 prefs.getString("resolution", null),
                 defaultStream.resolution
             ),
+            customWidth = prefs.getInt("custom_width", defaultStream.customWidth),
+            customHeight = prefs.getInt("custom_height", defaultStream.customHeight),
             autoBitrate = prefs.getBoolean("auto_bitrate", defaultStream.autoBitrate),
             manualBitrateMbps = prefs.getInt("manual_bitrate_mbps", defaultStream.manualBitrateMbps)
         )
@@ -33,6 +35,11 @@ class ViewerSettingsStore(context: Context) {
                 prefs.getString("touch_mode", null),
                 defaults.touchMode
             ),
+            displayMode = enumOrDefault(
+                prefs.getString("display_mode", null),
+                defaults.displayMode
+            ),
+            fullscreen = prefs.getBoolean("fullscreen", defaults.fullscreen),
             statsVisible = prefs.getBoolean("stats_visible", defaults.statsVisible)
         ).normalized()
     }
@@ -42,10 +49,14 @@ class ViewerSettingsStore(context: Context) {
             .putInt("fps", settings.stream.fps)
             .putString("quality", settings.stream.quality.name)
             .putString("resolution", settings.stream.resolution.name)
+            .putInt("custom_width", settings.stream.customWidth)
+            .putInt("custom_height", settings.stream.customHeight)
             .putBoolean("auto_bitrate", settings.stream.autoBitrate)
             .putInt("manual_bitrate_mbps", settings.stream.manualBitrateMbps)
             .putString("orientation", settings.orientation.name)
             .putString("touch_mode", settings.touchMode.name)
+            .putString("display_mode", settings.displayMode.name)
+            .putBoolean("fullscreen", settings.fullscreen)
             .putBoolean("stats_visible", settings.statsVisible)
             .apply()
     }

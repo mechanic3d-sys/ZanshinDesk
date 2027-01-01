@@ -5,6 +5,7 @@ import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -289,6 +290,8 @@ class WebRtcRemoteConnection(
         var targetBitrateKbps: Int? = null
         var encoderName: String? = null
         var encoderHardware: Boolean? = null
+        var hostCaptureFps: Int? = null
+        var hostEncodeFps: Int? = null
         var remoteDescriptionSet = false
         val remoteCandidateLock = Any()
         val pendingRemoteCandidates = mutableListOf<IceCandidatePayload>()
@@ -311,11 +314,14 @@ class WebRtcRemoteConnection(
                     framesDropped = latestStats.framesDropped,
                     jitterMs = latestStats.jitterMs,
                     packetsLost = latestStats.packetsLost,
+                    packetLossPercent = latestStats.packetLossPercent,
                     codec = latestStats.codec,
                     targetFps = targetFps,
                     targetBitrateKbps = targetBitrateKbps,
                     encoder = encoderName,
-                    hardware = encoderHardware
+                    hardware = encoderHardware,
+                    captureFps = hostCaptureFps,
+                    encodeFps = hostEncodeFps
                 )
             )
         }
@@ -591,6 +597,13 @@ class WebRtcRemoteConnection(
                     else -> null
                 }
 
+                is SignalMessage.StreamStats -> {
+                    message.captureFps?.let { hostCaptureFps = it.roundToInt() }
+                    message.encodeFps?.let { hostEncodeFps = it.roundToInt() }
+                    if (reachedConnected) emitConnected()
+                    null
+                }
+
                 is SignalMessage.Error -> when (message.code) {
                     "host_offline", "host_unavailable" -> AttemptOutcome.Terminal(FRIENDLY_HOST_OFFLINE)
                     "busy" -> AttemptOutcome.Terminal(FRIENDLY_BUSY)
@@ -740,7 +753,8 @@ class WebRtcRemoteConnection(
                                         framesDecoded = sample.framesDecoded,
                                         framesDropped = sample.framesDropped,
                                         packetsLost = sample.packetsLost,
-                                        codec = sample.codec
+                                        codec = sample.codec,
+                                        packetsReceived = sample.packetsReceived
                                     )
                                     events.trySend(AttemptEvent.Stats(stats))
                                 }
@@ -838,6 +852,7 @@ private data class RawStatsSample(
     val framesDecoded: Long? = null,
     val framesDropped: Long? = null,
     val packetsLost: Long? = null,
+    val packetsReceived: Long? = null,
     val codec: String? = null
 )
 
@@ -852,6 +867,7 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
     var framesDecoded: Long? = null
     var framesDropped: Long? = null
     var packetsLost: Long? = null
+    var packetsReceived: Long? = null
     var codec: String? = null
     val codecsById = HashMap<String, String>()
     for (stat in report.statsMap.values) {
@@ -879,6 +895,7 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
                     framesDecoded = (stat.members["framesDecoded"] as? Number)?.toLong()
                     framesDropped = (stat.members["framesDropped"] as? Number)?.toLong()
                     packetsLost = (stat.members["packetsLost"] as? Number)?.toLong()
+                    packetsReceived = (stat.members["packetsReceived"] as? Number)?.toLong()
                     val codecId = stat.members["codecId"] as? String
                     codec = codecId?.let { codecsById[it] }?.substringAfter('/', "")
                         ?.takeIf { it.isNotBlank() }
@@ -917,6 +934,7 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
         framesDecoded = framesDecoded,
         framesDropped = framesDropped,
         packetsLost = packetsLost,
+        packetsReceived = packetsReceived,
         codec = codec
     )
 }

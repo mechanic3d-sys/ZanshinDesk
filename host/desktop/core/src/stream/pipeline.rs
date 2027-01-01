@@ -26,6 +26,9 @@ use super::nv12::bgra_to_nv12_scaled;
 
 const OUTPUT_QUEUE: usize = 8;
 pub const DEFAULT_FPS: u32 = 60;
+/// FPS values offered by the viewer. `0` in [StreamSettings] means Auto and
+/// resolves to [DEFAULT_FPS]. Encoder fallback uses this ordered set.
+const FPS_CANDIDATES: [u32; 5] = [120, 90, 60, 30, 15];
 /// Re-encode the last captured frame at least this often so a static desktop
 /// still proves liveness to the decoder and lets us recover from packet loss.
 const KEEPALIVE: Duration = Duration::from_millis(1000);
@@ -58,8 +61,21 @@ impl Default for StreamSettings {
 }
 
 impl StreamSettings {
+    /// Resolved capture/encode target: Auto (`0`) uses 60 FPS.
+    pub fn resolved_fps(self) -> u32 {
+        if self.fps == 0 {
+            DEFAULT_FPS
+        } else {
+            self.fps.clamp(15, 120)
+        }
+    }
+
     pub fn normalized(self) -> Self {
-        let fps = self.fps.clamp(15, 120);
+        let fps = if self.fps == 0 {
+            0
+        } else {
+            self.fps.clamp(15, 120)
+        };
         let bitrate_bps = if self.bitrate_bps == 0 {
             0
         } else {
@@ -118,7 +134,10 @@ pub enum PipelineEvent {
         hardware: bool,
     },
     Stats {
+        /// Encoded (submitted to encoder) frames per second.
         fps: f32,
+        /// New desktop frames delivered by DXGI Desktop Duplication per second.
+        capture_fps: f32,
         bitrate_kbps: u32,
         dropped: u64,
     },
@@ -281,21 +300,46 @@ fn build_encoder(
     let settings = settings.normalized();
     let (output_width, output_height) =
         fit_output_dimensions(src_w, src_h, settings.max_width, settings.max_height);
-    let fps = settings.fps;
-    let bitrate = desired_bitrate(output_width, output_height, fps, &settings);
-    let encoder = new_h264_encoder_for(
-        output_width,
-        output_height,
-        fps,
-        bitrate,
-        prefer_hardware,
-        settings.prefer_quality,
-    )?;
-    Ok((encoder, output_width, output_height, fps, bitrate))
+    let requested_fps = settings.resolved_fps();
+    let bitrate = desired_bitrate(output_width, output_height, requested_fps, &settings);
+    let mut candidates = vec![requested_fps];
+    let mut fallback: Vec<u32> = FPS_CANDIDATES
+        .into_iter()
+        .filter(|fps| *fps != requested_fps)
+        .collect();
+    fallback.sort_by_key(|fps| {
+        (
+            (*fps as i32 - requested_fps as i32).abs(),
+            // Prefer the lower rate when two candidates are equally close.
+            u8::from(*fps > requested_fps),
+        )
+    });
+    candidates.extend(fallback);
+    let mut last_error = String::new();
+    for fps in candidates {
+        let encoder = match new_h264_encoder_for(
+            output_width,
+            output_height,
+            fps,
+            bitrate,
+            prefer_hardware,
+            settings.prefer_quality,
+        ) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
+        };
+        // The real achieved rate is what the viewer must see; if the requested
+        // rate was unsupported, the encoder info carries the nearest fallback.
+        return Ok((encoder, output_width, output_height, fps, bitrate));
+    }
+    Err(last_error)
 }
 
 fn snapshot_latest(
-    capture: &DesktopCapture,
+    capture: &mut DesktopCapture,
     output_width: u32,
     output_height: u32,
     out: &mut Vec<u8>,
@@ -398,7 +442,7 @@ fn run_pipeline(
     let mut last_nv12: Vec<u8> = Vec::new();
     // The capture keeps the most recent desktop image in its staging texture,
     // so we can seed the pipeline even on a static desktop.
-    let mut have_frame = snapshot_latest(&capture, output_width, output_height, &mut last_nv12);
+    let mut have_frame = snapshot_latest(&mut capture, output_width, output_height, &mut last_nv12);
     let mut paused = false;
     let mut force_keyframe = true;
     let mut resume_refresh = false;
@@ -406,6 +450,7 @@ fn run_pipeline(
     let mut last_encoded: Option<Instant> = None;
     let mut stat_window_start = Instant::now();
     let mut stat_frames = 0u32;
+    let mut stat_capture_frames = 0u32;
     let mut stat_bytes = 0usize;
     let mut dropped = 0u64;
     let started = Instant::now();
@@ -478,7 +523,7 @@ fn run_pipeline(
                     force_keyframe = true;
                     next_due = Instant::now();
                     have_frame =
-                        snapshot_latest(&capture, output_width, output_height, &mut last_nv12);
+                        snapshot_latest(&mut capture, output_width, output_height, &mut last_nv12);
                     emit_started(&event_tx, output_width, output_height, bitrate, &encoder);
                 }
                 Err(error) => {
@@ -546,7 +591,7 @@ fn run_pipeline(
                 }
             }
             force_keyframe = true;
-            have_frame = snapshot_latest(&capture, output_width, output_height, &mut last_nv12);
+            have_frame = snapshot_latest(&mut capture, output_width, output_height, &mut last_nv12);
             next_due = Instant::now();
         }
 
@@ -586,6 +631,7 @@ fn run_pipeline(
                 }
                 should_encode = true;
                 encode_last = false;
+                stat_capture_frames += 1;
             }
             Ok(true) => {
                 // Frame delivered but the conversion closure did not run
@@ -636,7 +682,7 @@ fn run_pipeline(
                         consecutive_encoder_errors = 0;
                         force_keyframe = true;
                         have_frame =
-                            snapshot_latest(&capture, output_width, output_height, &mut last_nv12);
+                            snapshot_latest(&mut capture, output_width, output_height, &mut last_nv12);
                         next_due = Instant::now();
                         emit_started(&event_tx, output_width, output_height, bitrate, &encoder);
                     }
@@ -730,11 +776,13 @@ fn run_pipeline(
             let seconds = window.as_secs_f32().max(0.001);
             let _ = event_tx.send(PipelineEvent::Stats {
                 fps: stat_frames as f32 / seconds,
+                capture_fps: stat_capture_frames as f32 / seconds,
                 bitrate_kbps: ((stat_bytes as f32 * 8.0) / seconds / 1000.0) as u32,
                 dropped,
             });
             stat_window_start = Instant::now();
             stat_frames = 0;
+            stat_capture_frames = 0;
             stat_bytes = 0;
         }
     }
@@ -802,9 +850,29 @@ mod tests {
             max_height: 0,
         }
         .normalized();
-        assert_eq!(native.fps, 15);
+        // fps == 0 is the Auto mode and resolves to a safe 60 FPS target.
+        assert_eq!(native.fps, 0);
+        assert_eq!(native.resolved_fps(), 60);
         assert_eq!(native.bitrate_bps, 0);
         assert_eq!((native.max_width, native.max_height), (0, 0));
+
+        assert_eq!(
+            StreamSettings {
+                fps: 90,
+                ..StreamSettings::default()
+            }
+            .normalized()
+            .fps,
+            90
+        );
+        assert_eq!(
+            StreamSettings {
+                fps: 120,
+                ..StreamSettings::default()
+            }
+            .resolved_fps(),
+            120
+        );
     }
 
     #[test]

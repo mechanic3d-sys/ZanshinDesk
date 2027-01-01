@@ -51,6 +51,14 @@ sealed interface SignalMessage {
         val message: String? = null
     ) : SignalMessage
 
+    /** Periodic Host capture/encode metrics (does not change stream state). */
+    data class StreamStats(
+        val captureFps: Float? = null,
+        val encodeFps: Float? = null,
+        val bitrateKbps: Int? = null,
+        val dropped: Long? = null
+    ) : SignalMessage
+
     data class Error(val code: String, val message: String? = null) : SignalMessage
 
     data class PeerLeft(val reason: String? = null) : SignalMessage
@@ -68,6 +76,12 @@ private fun JsonObject.int(key: String): Int? =
 
 private fun JsonObject.bool(key: String): Boolean? =
     (this[key] as? JsonPrimitive)?.booleanOrNull
+
+private fun JsonObject.float(key: String): Float? =
+    string(key)?.toFloatOrNull()?.takeIf { it.isFinite() }
+
+private fun JsonObject.long(key: String): Long? =
+    string(key)?.toLongOrNull()
 
 /** Разбирает входящее сообщение сигнального WebSocket (от backend или Host). */
 fun parseSignalMessage(raw: String): SignalMessage? {
@@ -99,6 +113,12 @@ fun parseSignalMessage(raw: String): SignalMessage? {
                 )
             }
         }
+        "stream_stats" -> SignalMessage.StreamStats(
+            captureFps = obj.float("capture_fps"),
+            encodeFps = obj.float("encode_fps"),
+            bitrateKbps = obj.int("bitrate_kbps"),
+            dropped = obj.long("dropped")
+        )
         "error" -> SignalMessage.Error(
             code = obj.string("code").orEmpty(),
             message = obj.string("message")
@@ -202,6 +222,7 @@ fun computeBitrateKbps(
 }
 
 data class StreamStats(
+    /** Receive FPS (decoded by WebRTC). */
     val fps: Int? = null,
     val bitrateKbps: Int? = null,
     val pingMs: Int? = null,
@@ -211,8 +232,46 @@ data class StreamStats(
     val framesDropped: Long? = null,
     val jitterMs: Int? = null,
     val packetsLost: Long? = null,
-    val codec: String? = null
+    val codec: String? = null,
+    val packetLossPercent: Int? = null,
+    val captureFps: Int? = null,
+    val encodeFps: Int? = null,
+    val renderFps: Int? = null
 )
+
+/** Counts renderer `onFrame` callbacks over time; safe to call from any thread. */
+class RenderFpsTracker {
+    private val lock = Any()
+    private var windowStartMs: Long? = null
+    private var frames = 0
+
+    fun reset() {
+        synchronized(lock) {
+            windowStartMs = null
+            frames = 0
+        }
+    }
+
+    fun onFrame(nowMs: Long) {
+        synchronized(lock) {
+            if (windowStartMs == null) windowStartMs = nowMs
+            frames++
+        }
+    }
+
+    /** Returns measured FPS once the current window is at least 500 ms long. */
+    fun fps(nowMs: Long): Int? {
+        synchronized(lock) {
+            val start = windowStartMs ?: return null
+            val elapsed = nowMs - start
+            if (elapsed < 500L) return null
+            val value = (frames * 1000.0 / elapsed).roundToInt()
+            frames = 0
+            windowStartMs = nowMs
+            return value
+        }
+    }
+}
 
 /** Накапливает дельту `bytesReceived` между тиками статистики WebRTC. */
 class StreamStatsTracker {
@@ -239,7 +298,8 @@ class StreamStatsTracker {
         framesDecoded: Long? = null,
         framesDropped: Long? = null,
         packetsLost: Long? = null,
-        codec: String? = null
+        codec: String? = null,
+        packetsReceived: Long? = null
     ): StreamStats {
         val bitrate = computeBitrateKbps(lastBytes, lastTimeMs, bytesReceived, timeMs)
         if (bytesReceived != null) {
@@ -265,6 +325,13 @@ class StreamStatsTracker {
             ?.takeIf { it.isFinite() && it >= 0.0 }
             ?.roundToInt()
         val jitter = jitterMs?.takeIf { it.isFinite() && it >= 0.0 }?.roundToInt()
+        val lost = packetsLost?.takeIf { it >= 0 }
+        val received = packetsReceived?.takeIf { it >= 0 }
+        val lossPercent = if (lost != null && received != null && received + lost > 0) {
+            (lost * 100.0 / (received + lost)).roundToInt()
+        } else {
+            null
+        }
         return StreamStats(
             fps = fps,
             bitrateKbps = bitrate,
@@ -274,8 +341,9 @@ class StreamStatsTracker {
             framesDecoded = framesDecoded?.takeIf { it >= 0 },
             framesDropped = framesDropped?.takeIf { it >= 0 },
             jitterMs = jitter,
-            packetsLost = packetsLost?.takeIf { it >= 0 },
-            codec = codec?.takeIf { it.isNotBlank() }
+            packetsLost = lost,
+            codec = codec?.takeIf { it.isNotBlank() },
+            packetLossPercent = lossPercent
         )
     }
 }
@@ -291,12 +359,22 @@ enum class StreamQuality(val preferQuality: Boolean, val title: String) {
 
 enum class StreamResolution(val maxWidth: Int, val maxHeight: Int, val title: String) {
     Native(0, 0, "Как на ПК"),
-    FullHd(1920, 1080, "1080p"),
     Hd(1280, 720, "720p"),
-    Sd(854, 480, "480p")
+    HdPlus(1600, 900, "900p"),
+    FullHd(1920, 1080, "1080p"),
+    Qhd(2560, 1440, "1440p"),
+    Uhd(3840, 2160, "4K"),
+    Custom(0, 0, "Своё")
+}
+
+enum class DisplayMode(val title: String) {
+    Fit("Fit"),
+    Fill("Fill"),
+    Stretch("Stretch")
 }
 
 enum class ScreenOrientation(val title: String) {
+    /** Landscape while connected, normal orientation after disconnect. */
     Auto("Авто"),
     Portrait("Портрет"),
     Landscape("Ландшафт")
@@ -308,14 +386,19 @@ enum class TouchMode(val title: String) {
 }
 
 data class StreamSettings(
+    /** 0 = Auto (Host resolves to 60 FPS), otherwise target FPS. */
     val fps: Int = 60,
     val quality: StreamQuality = StreamQuality.Speed,
     val resolution: StreamResolution = StreamResolution.Native,
+    val customWidth: Int = 1920,
+    val customHeight: Int = 1080,
     val autoBitrate: Boolean = true,
     val manualBitrateMbps: Int = 8
 ) {
     fun normalized(): StreamSettings = copy(
-        fps = fps.coerceIn(15, 120),
+        fps = if (fps == 0) 0 else fps.coerceIn(15, 120),
+        customWidth = (customWidth.coerceIn(160, 7680) and 1.inv()),
+        customHeight = (customHeight.coerceIn(160, 4320) and 1.inv()),
         manualBitrateMbps = manualBitrateMbps.coerceIn(1, 50)
     )
 }
@@ -323,7 +406,9 @@ data class StreamSettings(
 data class ViewerSettings(
     val stream: StreamSettings = StreamSettings(),
     val orientation: ScreenOrientation = ScreenOrientation.Auto,
-    val touchMode: TouchMode = TouchMode.Direct,
+    val touchMode: TouchMode = TouchMode.Cursor,
+    val displayMode: DisplayMode = DisplayMode.Fit,
+    val fullscreen: Boolean = true,
     val statsVisible: Boolean = false
 ) {
     fun normalized(): ViewerSettings = copy(stream = stream.normalized())
@@ -337,12 +422,15 @@ data class ViewerSettings(
  */
 fun streamSettingsJson(settings: StreamSettings): String {
     val normalized = settings.normalized()
+    val custom = normalized.resolution == StreamResolution.Custom
+    val maxWidth = if (custom) normalized.customWidth else normalized.resolution.maxWidth
+    val maxHeight = if (custom) normalized.customHeight else normalized.resolution.maxHeight
     return buildJsonObject {
         put("type", "settings")
         put("fps", normalized.fps)
         put("bitrate_kbps", if (normalized.autoBitrate) 0 else normalized.manualBitrateMbps * 1000)
-        put("max_width", normalized.resolution.maxWidth)
-        put("max_height", normalized.resolution.maxHeight)
+        put("max_width", maxWidth)
+        put("max_height", maxHeight)
         put("prefer_quality", normalized.quality.preferQuality)
     }.toString()
 }
@@ -356,16 +444,64 @@ data class ViewportTransform(
     val isZoomed: Boolean get() = scale > 1.02f
 }
 
+/**
+ * Base rectangle occupied by the video inside the view before user zoom/pan.
+ * Fit keeps the whole desktop with black bars, Fill covers the view (cropped),
+ * Stretch maps the whole video onto the view (non-uniform scaling).
+ */
+fun displayContentRect(
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    displayMode: DisplayMode
+): FitRect {
+    if (viewWidth <= 0f || viewHeight <= 0f) return FitRect(0f, 0f, 0f, 0f)
+    val fit = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (displayMode == DisplayMode.Stretch) {
+        return FitRect(0f, 0f, viewWidth, viewHeight)
+    }
+    if (displayMode == DisplayMode.Fit || fit.width <= 0f || fit.height <= 0f) return fit
+    if (videoWidth == null || videoHeight == null || videoWidth <= 0 || videoHeight <= 0) {
+        return FitRect(0f, 0f, viewWidth, viewHeight)
+    }
+    val cover = maxOf(viewWidth / fit.width, viewHeight / fit.height)
+    val width = fit.width * cover
+    val height = fit.height * cover
+    return FitRect((viewWidth - width) / 2f, (viewHeight - height) / 2f, width, height)
+}
+
+/**
+ * Extra scale applied to the FIT-rendered SurfaceView to obtain Fill/Stretch.
+ * SurfaceViewRenderer always uses SCALE_ASPECT_FIT; scaling the View keeps a
+ * single rendering path and lets Fill/Stretch reuse the same touch mapping.
+ */
+fun displayBaseScale(
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    displayMode: DisplayMode
+): ViewPoint {
+    if (viewWidth <= 0f || viewHeight <= 0f) return ViewPoint(1f, 1f)
+    val fit = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    val content = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
+    if (fit.width <= 0f || fit.height <= 0f || content.width <= 0f || content.height <= 0f) {
+        return ViewPoint(1f, 1f)
+    }
+    return ViewPoint(content.width / fit.width, content.height / fit.height)
+}
+
 fun clampViewport(
     viewport: ViewportTransform,
     viewWidth: Float,
     viewHeight: Float,
     videoWidth: Int?,
-    videoHeight: Int?
+    videoHeight: Int?,
+    displayMode: DisplayMode = DisplayMode.Fit
 ): ViewportTransform {
     val scale = viewport.scale.coerceIn(1f, 3f)
-    if (scale <= 1.001f) return ViewportTransform(1f, 0f, 0f)
-    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    val rect = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
     if (rect.width <= 0f || rect.height <= 0f) return ViewportTransform(scale, 0f, 0f)
     val maxX = ((rect.width * scale - viewWidth) / 2f).coerceAtLeast(0f)
     val maxY = ((rect.height * scale - viewHeight) / 2f).coerceAtLeast(0f)
@@ -373,6 +509,27 @@ fun clampViewport(
         scale = scale,
         offsetX = viewport.offsetX.coerceIn(-maxX, maxX),
         offsetY = viewport.offsetY.coerceIn(-maxY, maxY)
+    )
+}
+
+/** Axes along which the content overflows the view and can be panned. */
+data class PanAxes(val x: Boolean, val y: Boolean)
+
+fun viewportPanAxes(
+    viewport: ViewportTransform,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    displayMode: DisplayMode = DisplayMode.Fit
+): PanAxes {
+    if (viewWidth <= 0f || viewHeight <= 0f) return PanAxes(false, false)
+    val rect = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
+    if (rect.width <= 0f || rect.height <= 0f) return PanAxes(false, false)
+    val scale = viewport.scale.coerceIn(1f, 3f)
+    return PanAxes(
+        x = rect.width * scale - viewWidth > 1f,
+        y = rect.height * scale - viewHeight > 1f
     )
 }
 
@@ -385,7 +542,8 @@ fun zoomViewport(
     viewWidth: Float,
     viewHeight: Float,
     videoWidth: Int?,
-    videoHeight: Int?
+    videoHeight: Int?,
+    displayMode: DisplayMode = DisplayMode.Fit
 ): ViewportTransform {
     if (!factor.isFinite() || factor <= 0f) return viewport
     val newScale = (viewport.scale * factor).coerceIn(1f, 3f)
@@ -396,7 +554,7 @@ fun zoomViewport(
     val newOffsetY = (focusY - cy) - (focusY - cy - viewport.offsetY) * ratio
     return clampViewport(
         ViewportTransform(newScale, newOffsetX, newOffsetY),
-        viewWidth, viewHeight, videoWidth, videoHeight
+        viewWidth, viewHeight, videoWidth, videoHeight, displayMode
     )
 }
 
@@ -407,12 +565,12 @@ fun panViewport(
     viewWidth: Float,
     viewHeight: Float,
     videoWidth: Int?,
-    videoHeight: Int?
+    videoHeight: Int?,
+    displayMode: DisplayMode = DisplayMode.Fit
 ): ViewportTransform {
-    if (!viewport.isZoomed) return ViewportTransform(1f, 0f, 0f)
     return clampViewport(
         viewport.copy(offsetX = viewport.offsetX + dx, offsetY = viewport.offsetY + dy),
-        viewWidth, viewHeight, videoWidth, videoHeight
+        viewWidth, viewHeight, videoWidth, videoHeight, displayMode
     )
 }
 
@@ -424,10 +582,11 @@ fun mapTouchToNormalizedWithViewport(
     viewHeight: Float,
     videoWidth: Int?,
     videoHeight: Int?,
-    viewport: ViewportTransform
+    viewport: ViewportTransform,
+    displayMode: DisplayMode = DisplayMode.Fit
 ): NormalizedPoint? {
     if (viewWidth <= 0f || viewHeight <= 0f) return null
-    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    val rect = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
     if (rect.width <= 0f || rect.height <= 0f) return null
     val scale = viewport.scale.coerceIn(1f, 3f)
     val renderedWidth = rect.width * scale
@@ -445,10 +604,11 @@ fun mapNormalizedToViewWithViewport(
     viewHeight: Float,
     videoWidth: Int?,
     videoHeight: Int?,
-    viewport: ViewportTransform
+    viewport: ViewportTransform,
+    displayMode: DisplayMode = DisplayMode.Fit
 ): ViewPoint? {
     if (viewWidth <= 0f || viewHeight <= 0f) return null
-    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    val rect = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
     if (rect.width <= 0f || rect.height <= 0f) return null
     val scale = viewport.scale.coerceIn(1f, 3f)
     val x = (point.x.coerceIn(0f, 1f) - 0.5f) * rect.width * scale +
@@ -459,9 +619,8 @@ fun mapNormalizedToViewWithViewport(
 }
 
 /**
- * Converts a drag in view pixels (cursor mode) into normalized desktop motion.
- * Relative sensitivity follows the zoomed video size, so zooming in gives
- * finer cursor control instead of moving faster.
+ * Converts a drag in view pixels into normalized desktop motion. Kept for
+ * callers/tests that used the earlier relative-cursor model.
  */
 fun cursorDeltaToNormalized(
     dx: Float,
@@ -470,10 +629,11 @@ fun cursorDeltaToNormalized(
     viewHeight: Float,
     videoWidth: Int?,
     videoHeight: Int?,
-    viewport: ViewportTransform
+    viewport: ViewportTransform,
+    displayMode: DisplayMode = DisplayMode.Fit
 ): NormalizedPoint? {
     if (viewWidth <= 0f || viewHeight <= 0f) return null
-    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    val rect = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
     if (rect.width <= 0f || rect.height <= 0f) return null
     val scale = viewport.scale.coerceIn(1f, 3f)
     if (!dx.isFinite() || !dy.isFinite()) return null
