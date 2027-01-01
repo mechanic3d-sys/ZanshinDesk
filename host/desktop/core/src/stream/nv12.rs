@@ -137,14 +137,10 @@ pub fn bgra_to_nv12_scaled(
             let (x0a, x1a, wxa) = xmap[ox0];
             let (x0b, x1b, wxb) = xmap[ox1];
 
-            let (r00, g00, b00) =
-                sample_bilinear(row_y0a, row_y1a, x0a, x1a, wxa, wya);
-            let (r01, g01, b01) =
-                sample_bilinear(row_y0a, row_y1a, x0b, x1b, wxb, wya);
-            let (r10, g10, b10) =
-                sample_bilinear(row_y0b, row_y1b, x0a, x1a, wxa, wyb);
-            let (r11, g11, b11) =
-                sample_bilinear(row_y0b, row_y1b, x0b, x1b, wxb, wyb);
+            let (r00, g00, b00) = sample_bilinear(row_y0a, row_y1a, x0a, x1a, wxa, wya);
+            let (r01, g01, b01) = sample_bilinear(row_y0a, row_y1a, x0b, x1b, wxb, wya);
+            let (r10, g10, b10) = sample_bilinear(row_y0b, row_y1b, x0a, x1a, wxa, wyb);
+            let (r11, g11, b11) = sample_bilinear(row_y0b, row_y1b, x0b, x1b, wxb, wyb);
 
             out_y0[ox0] = luma(r00, g00, b00);
             out_y0[ox1] = luma(r01, g01, b01);
@@ -279,7 +275,15 @@ mod tests {
         let mut direct = Vec::new();
         let mut scaled = Vec::new();
         bgra_to_nv12_tight(&source, width, height, &mut direct);
-        let written = bgra_to_nv12_scaled(&source, width * 4, width, height, width, height, &mut scaled);
+        let written = bgra_to_nv12_scaled(
+            &source,
+            width * 4,
+            width,
+            height,
+            width,
+            height,
+            &mut scaled,
+        );
         assert_eq!(written, direct.len());
         assert_eq!(scaled, direct);
     }
@@ -331,8 +335,14 @@ mod tests {
         let red_v = uv[1] as i32;
         let blue_u = uv[6] as i32;
         let blue_v = uv[7] as i32;
-        assert!(red_u < 110 && red_v > 200, "left half must be red: {red_u},{red_v}");
-        assert!(blue_u > 200 && blue_v < 140, "right half must be blue: {blue_u},{blue_v}");
+        assert!(
+            red_u < 110 && red_v > 200,
+            "left half must be red: {red_u},{red_v}"
+        );
+        assert!(
+            blue_u > 200 && blue_v < 140,
+            "right half must be blue: {blue_u},{blue_v}"
+        );
     }
 
     #[test]

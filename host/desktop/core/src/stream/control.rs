@@ -497,7 +497,9 @@ mod tests {
             .max_width,
             0
         );
-        assert!(parse_stream_settings(&json!({"type": "mouse_move", "x": 0.1, "y": 0.2})).is_none());
+        assert!(
+            parse_stream_settings(&json!({"type": "mouse_move", "x": 0.1, "y": 0.2})).is_none()
+        );
         assert!(parse_stream_settings(&json!({})).is_none());
     }
 }

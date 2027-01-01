@@ -263,8 +263,12 @@ pub fn fit_output_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> 
         return (sw, sh);
     }
     let scale = (mw as f64 / sw as f64).min(mh as f64 / sh as f64);
-    let w = (((sw as f64 * scale).round() as u32).max(2) & !1).min(mw).max(2);
-    let h = (((sh as f64 * scale).round() as u32).max(2) & !1).min(mh).max(2);
+    let w = (((sw as f64 * scale).round() as u32).max(2) & !1)
+        .min(mw)
+        .max(2);
+    let h = (((sh as f64 * scale).round() as u32).max(2) & !1)
+        .min(mh)
+        .max(2);
     (w, h)
 }
 
@@ -388,13 +392,7 @@ fn run_pipeline(
             }
         };
     let mut frame_interval = interval_for_fps(fps);
-    emit_started(
-        &event_tx,
-        output_width,
-        output_height,
-        bitrate,
-        &encoder,
-    );
+    emit_started(&event_tx, output_width, output_height, bitrate, &encoder);
 
     let mut nv12: Vec<u8> = Vec::new();
     let mut last_nv12: Vec<u8> = Vec::new();
@@ -435,13 +433,7 @@ fn run_pipeline(
                     let bps = bps.clamp(300_000, MAX_AUTO_BITRATE);
                     if encoder.set_bitrate(bps) {
                         bitrate = bps;
-                        emit_started(
-                            &event_tx,
-                            output_width,
-                            output_height,
-                            bitrate,
-                            &encoder,
-                        );
+                        emit_started(&event_tx, output_width, output_height, bitrate, &encoder);
                     }
                 }
                 Ok(PipelineControl::Configure(new_settings)) => {
@@ -453,21 +445,13 @@ fn run_pipeline(
                             && normalized.prefer_quality == settings.prefer_quality
                             && normalized.max_width == settings.max_width
                             && normalized.max_height == settings.max_height;
-                        if only_manual_bitrate
-                            && encoder.set_bitrate(normalized.bitrate_bps)
-                        {
+                        if only_manual_bitrate && encoder.set_bitrate(normalized.bitrate_bps) {
                             // Manual bitrate changes apply immediately without a
                             // full encoder restart, so dragging the slider does
                             // not flash or drop the stream.
                             settings = normalized;
                             bitrate = normalized.bitrate_bps;
-                            emit_started(
-                                &event_tx,
-                                output_width,
-                                output_height,
-                                bitrate,
-                                &encoder,
-                            );
+                            emit_started(&event_tx, output_width, output_height, bitrate, &encoder);
                         } else {
                             pending_settings = Some(normalized);
                         }
@@ -554,7 +538,9 @@ fn run_pipeline(
                     }
                     Err(error) => {
                         let _ = event_tx.send(PipelineEvent::Warning {
-                            message: format!("Не удалось перезапустить энкодер после паузы: {error}"),
+                            message: format!(
+                                "Не удалось перезапустить энкодер после паузы: {error}"
+                            ),
                         });
                     }
                 }
@@ -837,14 +823,8 @@ mod tests {
         let latency_bps = desired_bitrate(1920, 1080, 60, &latency);
         let quality_bps = desired_bitrate(1920, 1080, 60, &quality);
         assert!(quality_bps > latency_bps);
-        assert_eq!(
-            latency_bps,
-            auto_bitrate_bps(1920, 1080, 60, false)
-        );
-        assert_eq!(
-            quality_bps,
-            auto_bitrate_bps(1920, 1080, 60, true)
-        );
+        assert_eq!(latency_bps, auto_bitrate_bps(1920, 1080, 60, false));
+        assert_eq!(quality_bps, auto_bitrate_bps(1920, 1080, 60, true));
     }
 
     #[test]
