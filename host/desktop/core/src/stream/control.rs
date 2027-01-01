@@ -575,3 +575,85 @@ mod tests {
         assert!(parse_stream_settings(&json!({})).is_none());
     }
 }
+
+/// Only reliable messages may cross a button/key boundary. Relative motion
+/// carries cumulative travel so a lost datagram need not be retransmitted.
+#[derive(Default)]
+pub(super) struct InputSession {
+    epoch: u64,
+    seq: u64,
+    travel: (f64, f64),
+    future: Option<Value>,
+    keys: Vec<u16>,
+    buttons: Vec<MouseButton>,
+}
+
+impl InputSession {
+    fn move_to(&mut self, value: &Value) {
+        let (Some(x), Some(y)) = (value["travelX"].as_f64(), value["travelY"].as_f64()) else {
+            return;
+        };
+        let dx = relative_delta(x - self.travel.0);
+        let dy = relative_delta(y - self.travel.1);
+        self.travel = (x, y);
+        if dx != 0 || dy != 0 {
+            execute_event(ControlEvent::MouseMoveRelative { dx, dy });
+        }
+    }
+
+    pub fn motion(&mut self, value: &Value) {
+        if value["type"] != "mouse_move_relative" { return; }
+        let (Some(epoch), Some(seq)) = (value["epoch"].as_u64(), value["seq"].as_u64()) else {
+            return;
+        };
+        if seq <= self.seq || epoch < self.epoch { return; }
+        if epoch > self.epoch {
+            if self.future.as_ref().and_then(|v| v["seq"].as_u64()).unwrap_or(0) < seq {
+                self.future = Some(value.clone());
+            }
+            return;
+        }
+        self.seq = seq;
+        self.move_to(value);
+    }
+
+    pub fn reliable(&mut self, value: &Value) {
+        if value["type"] == "mouse_move_relative" && value.get("seq").is_some() {
+            self.motion(value);
+            return;
+        }
+        let Some(event) = parse_control_event(value) else { return; };
+        if let Some(epoch) = value["epoch"].as_u64() {
+            self.move_to(value);
+            self.epoch = epoch;
+            self.seq = value["seq"].as_u64().unwrap_or(self.seq);
+        }
+        match &event {
+            ControlEvent::Key { vk, action } => {
+                self.keys.retain(|k| k != vk);
+                if *action == ButtonAction::Down { self.keys.push(*vk); }
+            }
+            ControlEvent::MouseButton { button, action, .. } => {
+                self.buttons.retain(|b| b != button);
+                if *action == ButtonAction::Down { self.buttons.push(*button); }
+            }
+            _ => {}
+        }
+        execute_event(event);
+        if let Some(next) = self.future.take() { self.motion(&next); }
+    }
+
+    pub fn release(&mut self) {
+        for vk in self.keys.drain(..) {
+            execute_event(ControlEvent::Key { vk, action: ButtonAction::Up });
+        }
+        for button in self.buttons.drain(..) {
+            execute_event(ControlEvent::MouseButton { button, action: ButtonAction::Up, point: None });
+        }
+        self.future = None;
+    }
+}
+
+impl Drop for InputSession {
+    fn drop(&mut self) { self.release(); }
+}

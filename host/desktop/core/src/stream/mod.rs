@@ -343,11 +343,14 @@ mod manager {
             let mut peer: Option<PeerSession> = None;
             let mut peer_rx: Option<mpsc::UnboundedReceiver<PeerEvent>> = None;
             let mut dc: Option<Arc<dyn DataChannel>> = None;
+            let mut motion: Option<Arc<dyn DataChannel>> = None;
+            let mut input = control::InputSession::default();
             let mut pending_ice: Vec<RTCIceCandidateInit> = Vec::new();
             let mut connected = false;
             let mut need_keyframe = true;
             let mut payload_type: Option<PayloadType> = None;
             let mut frames_sent: u64 = 0;
+            let mut last_pts: Option<i64> = None;
             let mut disconnected_since: Option<Instant> = None;
             let mut loss_streak: u32 = 0;
             let mut max_bitrate_kbps = 0_u32;
@@ -398,6 +401,7 @@ mod manager {
                             Some(StreamCommand::SetPaused(paused)) => {
                                 user_paused.store(paused, Ordering::SeqCst);
                                 ctx.paused = paused;
+                                if paused { input.release(); }
                                 need_keyframe = true;
                                 if connected {
                                     if let Some(sid) = session_id.as_deref() {
@@ -430,6 +434,8 @@ mod manager {
                                         peer = None;
                                         peer_rx = None;
                                         dc = None;
+                                        motion = None;
+                                        input = control::InputSession::default();
                                         pending_ice.clear();
                                         connected = false;
                                         need_keyframe = true;
@@ -452,6 +458,8 @@ mod manager {
                                             session_id = None;
                                             peer_rx = None;
                                             dc = None;
+                                            motion = None;
+                                            input = control::InputSession::default();
                                             pending_ice.clear();
                                             connected = false;
                                             need_keyframe = true;
@@ -472,6 +480,8 @@ mod manager {
                                                     old.close().await;
                                                 }
                                                 dc = None;
+                                                motion = None;
+                                                input = control::InputSession::default();
                                                 connected = false;
                                                 need_keyframe = true;
                                                 payload_type = None;
@@ -541,7 +551,12 @@ mod manager {
                                         if !need_keyframe || packet.keyframe {
                                             need_keyframe = false;
                                             let target_fps = ctx.info.as_ref().map(|info| info.fps.max(1)).unwrap_or(30);
-                                            let duration = Duration::from_secs_f64(1.0 / target_fps as f64);
+                                            let duration = last_pts.replace(packet.pts_ms)
+                                                .filter(|_| frames_sent > 0)
+                                                .map(|p| packet.pts_ms.saturating_sub(p))
+                                                .filter(|d| (1..=1000).contains(d))
+                                                .map(|d| Duration::from_millis(d as u64))
+                                                .unwrap_or_else(|| Duration::from_secs_f64(1.0 / target_fps as f64));
                                             if let Err(_error) = current.write_sample(pt, packet.data, duration).await {
                                                 // The track is no longer writable: treat as
                                                 // peer failure and wait for a new offer.
@@ -549,6 +564,8 @@ mod manager {
                                                     old.close().await;
                                                 }
                                                 dc = None;
+                                                motion = None;
+                                                input = control::InputSession::default();
                                                 connected = false;
                                                 need_keyframe = true;
                                                 payload_type = None;
@@ -571,6 +588,8 @@ mod manager {
                                 pipeline_events = None;
                                 applied_pause = None;
                                 pipeline_retry_at = Some(Instant::now() + PIPELINE_RETRY);
+                                input.release();
+                                motion = None;
                                 mark_pipeline_failed(
                                     &mut ctx, specific, &mut peer, &mut dc, &mut connected,
                                     &mut need_keyframe, &mut payload_type, &mut frames_sent,
@@ -618,7 +637,7 @@ mod manager {
                                 fps,
                                 capture_fps,
                                 bitrate_kbps,
-                                dropped,
+                                dropped, metrics,
                             }) => {
                                 ctx.stats.fps = fps;
                                 ctx.stats.capture_fps = capture_fps;
@@ -626,12 +645,13 @@ mod manager {
                                 ctx.stats.dropped = dropped;
                                 if connected {
                                     if let Some(sid) = session_id.as_deref() {
-                                        let payload = stream_stats_payload(
+                                        let mut payload = stream_stats_payload(
                                             capture_fps,
                                             fps,
                                             bitrate_kbps,
                                             dropped,
                                         );
+                                        payload["metrics"] = metrics;
                                         let _ = send_wrapped(&mut writer, sid, payload).await;
                                     }
                                     publish(&status_tx, &ctx, session_id.is_some(), true, frames_sent);
@@ -646,6 +666,8 @@ mod manager {
                                 pipeline_events = None;
                                 applied_pause = None;
                                 pipeline_retry_at = Some(Instant::now() + PIPELINE_RETRY);
+                                input.release();
+                                motion = None;
                                 mark_pipeline_failed(
                                     &mut ctx, Some(message), &mut peer, &mut dc, &mut connected,
                                     &mut need_keyframe, &mut payload_type, &mut frames_sent,
@@ -660,6 +682,8 @@ mod manager {
                                 pipeline_events = None;
                                 applied_pause = None;
                                 pipeline_retry_at = Some(Instant::now() + PIPELINE_RETRY);
+                                input.release();
+                                motion = None;
                                 mark_pipeline_failed(
                                     &mut ctx, specific, &mut peer, &mut dc, &mut connected,
                                     &mut need_keyframe, &mut payload_type, &mut frames_sent,
@@ -713,6 +737,8 @@ mod manager {
                                             old.close().await;
                                         }
                                         dc = None;
+                                        motion = None;
+                                        input = control::InputSession::default();
                                         peer_rx = None;
                                         pending_ice.clear();
                                         connected = false;
@@ -722,6 +748,7 @@ mod manager {
                                         publish(&status_tx, &ctx, session_id.is_some(), false, frames_sent);
                                     }
                                     RTCPeerConnectionState::Disconnected => {
+                                        input.release();
                                         if disconnected_since.is_none() {
                                             disconnected_since = Some(Instant::now());
                                         }
@@ -733,9 +760,23 @@ mod manager {
                                 let label = channel.label().await.unwrap_or_default();
                                 if label == CONTROL_LABEL && peer.is_some() {
                                     dc = Some(channel);
+                                } else if label == "motion" && peer.is_some() {
+                                    motion = Some(channel);
                                 }
                             }
                             None => {}
+                        }
+                    }
+                    movement = next_dc_event(&motion) => {
+                        match movement {
+                            Some(DataChannelEvent::OnMessage(msg)) if connected && disconnected_since.is_none() && dc.is_some()
+                                && !ctx.paused && msg.data.len() < 1024 => {
+                                if let Ok(value) = serde_json::from_slice::<Value>(&msg.data) {
+                                    input.motion(&value);
+                                }
+                            }
+                            Some(DataChannelEvent::OnClose) | None => motion = None,
+                            _ => {}
                         }
                     }
                     dc_event = next_dc_event(&dc) => {
@@ -769,7 +810,7 @@ mod manager {
                                                     handle.apply_settings(viewer_settings);
                                                 }
                                             } else {
-                                                control::handle_control_message(&value);
+                                                if !ctx.paused && disconnected_since.is_none() { input.reliable(&value); }
                                             }
                                         }
                                     }
@@ -777,6 +818,8 @@ mod manager {
                             }
                             Some(DataChannelEvent::OnClose) | None => {
                                 dc = None;
+                                motion = None;
+                                input = control::InputSession::default();
                             }
                             Some(_) => {}
                         }
@@ -788,6 +831,8 @@ mod manager {
                                     old.close().await;
                                 }
                                 dc = None;
+                                motion = None;
+                                input = control::InputSession::default();
                                 peer_rx = None;
                                 pending_ice.clear();
                                 connected = false;
@@ -819,8 +864,9 @@ mod manager {
             }
 
             // Signaling connection ended: tear down the viewer session (all
-            // session locals are dropped at the end of this iteration). The
-            // pipeline keeps running but is paused by the next loop iteration.
+            // session locals are dropped at the end of this iteration).
+            input.release();
+            // The pipeline keeps running but is paused by the next loop iteration.
             if let Some(old) = peer.take() {
                 old.close().await;
             }

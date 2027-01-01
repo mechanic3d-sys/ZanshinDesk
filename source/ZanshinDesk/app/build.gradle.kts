@@ -19,8 +19,8 @@ android {
         applicationId = "com.zanshin.desk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.8.0"
+        versionCode = 11
+        versionName = "0.8.2"
 
         // ZANSHIN_BACKEND_URL and ZANSHIN_GOOGLE_WEB_CLIENT_ID can be supplied through
         // Gradle properties (-P...) or environment variables. They are not secrets.
@@ -80,4 +80,5 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
 }

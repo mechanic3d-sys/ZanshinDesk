@@ -379,6 +379,10 @@ impl H264Encoder {
             );
         }
 
+        // Optional per-driver setting. Baseline profile also excludes B pictures.
+        let _ = encoder.set_codec_u32(
+            &windows::Win32::Media::MediaFoundation::CODECAPI_AVEncMPVDefaultBPictureCount, 0,
+        );
         unsafe {
             encoder
                 .transform
@@ -491,8 +495,8 @@ impl H264Encoder {
         }
         if self.async_mode {
             self.need_input = self.need_input.saturating_sub(1);
-            // Wait briefly for the output event corresponding to this frame.
-            let _ = self.pump_events(Duration::from_millis(40), true, &mut packets)?;
+            // Drain ready output only. The capture loop polls outstanding samples.
+            let _ = self.pump_events(Duration::ZERO, false, &mut packets)?;
         } else {
             self.drain_sync_outputs(&mut packets)?;
         }

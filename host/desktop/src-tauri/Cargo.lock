@@ -5585,26 +5585,31 @@ dependencies = [
 
 [[package]]
 name = "zanshin-host-core"
-version = "0.8.0"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "keyring",
  "reqwest 0.12.28",
  "rtc",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "webrtc",
+ "webpki-roots 1.0.12",
  "windows",
 ]
 
 [[package]]
 name = "zanshindesk-host"
-version = "0.8.0"
+version = "0.8.2"
 dependencies = [
  "serde",
  "serde_json",

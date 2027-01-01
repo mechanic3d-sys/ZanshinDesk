@@ -104,17 +104,18 @@ fun friendlyNetworkMessage(error: Throwable): String = when (error) {
 }
 
 class HttpTransport(baseUrl: String) {
+    private val base = (baseUrl.trim().ifEmpty { "http://10.0.2.2:8080" }.trimEnd('/'))
+        .toHttpUrlOrNull()
+        ?: throw IllegalArgumentException("Некорректный адрес backend: $baseUrl")
+
     val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .backendRoutes(base)
         .build()
-
-    private val base = (baseUrl.trim().ifEmpty { "http://10.0.2.2:8080" }.trimEnd('/'))
-        .toHttpUrlOrNull()
-        ?: throw IllegalArgumentException("Некорректный адрес backend: $baseUrl")
 
     fun url(path: String): okhttp3.HttpUrl {
         val trimmed = path.trim()

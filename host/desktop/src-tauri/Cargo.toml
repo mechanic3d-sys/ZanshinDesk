@@ -1,6 +1,6 @@
 [package]
 name = "zanshindesk-host"
-version = "0.8.0"
+version = "0.8.2"
 edition = "2021"
 description = "ZanshinDesk Host for Windows — pairing and presence companion for the ZanshinDesk account"
 license = "MIT"

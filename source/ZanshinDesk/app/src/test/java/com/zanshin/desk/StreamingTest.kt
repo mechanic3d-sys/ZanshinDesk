@@ -90,7 +90,8 @@ class StreamingTest {
         )
         assertNull(first.bitrateKbps)
         assertEquals(30, first.fps)
-        assertEquals(12, first.pingMs)
+        assertNull(first.pingMs)
+        assertEquals(12, first.jitterMs)
         assertEquals(1920, first.videoWidth)
         assertEquals(1080, first.videoHeight)
 
@@ -243,5 +244,41 @@ class StreamingTest {
         // Вверх: отрицательное смещение.
         assertEquals(-1, accumulator.add(-80f))
         assertEquals(0, accumulator.add(Float.NaN))
+    }
+}
+
+class RouteOrderTest {
+    @Test
+    fun expiresAndRespectsNetworkAddressChanges() {
+        val a = java.net.InetAddress.getByName("192.0.2.1")
+        val b = java.net.InetAddress.getByName("192.0.2.2")
+        val routes = RouteOrder()
+        routes.remember(b, 1)
+        assertEquals(listOf(b, a), routes.order(listOf(a, b), 2))
+        assertEquals(listOf(a), routes.order(listOf(a), 3))
+        assertEquals(listOf(a, b), routes.order(listOf(a, b), 50_000_000_000L))
+        routes.remember(null, 0)
+        assertEquals(listOf(a, b), routes.order(listOf(a, b), 4))
+    }
+}
+
+class InvalidCertificateTest {
+    @Test
+    fun untrustedServerNeverReceivesPost() {
+        val cert = okhttp3.tls.HeldCertificate.Builder()
+            .addSubjectAlternativeName("localhost").build()
+        val credentials = okhttp3.tls.HandshakeCertificates.Builder()
+            .heldCertificate(cert).build()
+        okhttp3.mockwebserver.MockWebServer().use { server ->
+            server.useHttps(credentials.sslSocketFactory(), false)
+            server.start()
+            val transport = HttpTransport(server.url("/").toString())
+            val request = okhttp3.Request.Builder().url(transport.url("/pairing"))
+                .post(okhttp3.RequestBody.create(null, byteArrayOf(1))).build()
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+                transport.execute(request)
+            }
+            assertEquals(0, server.requestCount)
+        }
     }
 }

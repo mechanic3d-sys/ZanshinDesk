@@ -104,9 +104,10 @@ class ComputerRepository(private val api: DeviceApi) {
             if (myGeneration == generation) _state.value = ComputersState.Empty
             return
         }
-        if (_state.value is ComputersState.Error) _state.value = ComputersState.Loading
+        // Keep the previous error visible while retrying.
         try {
-            val list = api.fetch()
+            val list = kotlinx.coroutines.withTimeoutOrNull(20_000L) { api.fetch() }
+                ?: throw java.net.SocketTimeoutException("Список ПК не получен за 20 секунд")
             if (myGeneration == generation && activeAccountId == accountId) publish(list)
         } catch (e: CancellationException) {
             throw e

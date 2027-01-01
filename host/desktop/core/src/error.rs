@@ -59,6 +59,8 @@ impl HostError {
         match self {
             Self::InvalidInput { message, .. } => message.clone(),
             Self::Api { message, .. } => message.clone(),
+            Self::Network(detail) if detail == "dns_tcp_tls" => "Не удалось установить защищённое соединение ни с одним адресом сервера.".into(),
+            Self::Network(detail) if detail == "timeout" => "Сервер не ответил вовремя. Повторите подключение.".into(),
             Self::Network(_) => {
                 "Не удалось связаться с сервером ZanshinDesk. Проверьте подключение к интернету и попробуйте ещё раз.".to_string()
             }

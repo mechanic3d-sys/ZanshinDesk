@@ -9,6 +9,7 @@
 //! The Tauri shell in `host/desktop/src-tauri` is a thin layer over [engine].
 
 pub mod client;
+mod dial;
 pub mod engine;
 pub mod error;
 pub mod protocol;

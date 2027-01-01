@@ -37,7 +37,8 @@ sealed interface ConnectionState {
         /** Host-side encoder submissions per second. */
         val encodeFps: Int? = null,
         /** Renderer frames presented on Android. */
-        val renderFps: Int? = null
+        val renderFps: Int? = null,
+        val diagnostics: Map<String, String> = emptyMap()
     ) : ConnectionState
 
     /** Сессия была создана, но связь прервалась — идёт автоматическое переподключение. */

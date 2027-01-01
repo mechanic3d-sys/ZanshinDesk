@@ -2921,12 +2921,15 @@ dependencies = [
 
 [[package]]
 name = "zanshin-host-core"
-version = "0.8.0"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
  "bytes",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "keyring",
  "reqwest",
  "rtc",
@@ -2934,9 +2937,11 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "url",
  "webrtc",
+ "webpki-roots 1.0.12",
  "windows",
 ]
 

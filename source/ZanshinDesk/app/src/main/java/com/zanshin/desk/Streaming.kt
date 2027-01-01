@@ -53,6 +53,7 @@ sealed interface SignalMessage {
 
     /** Periodic Host capture/encode metrics (does not change stream state). */
     data class StreamStats(
+        val hostMetrics: JsonObject? = null,
         val captureFps: Float? = null,
         val encodeFps: Float? = null,
         val bitrateKbps: Int? = null,
@@ -114,6 +115,7 @@ fun parseSignalMessage(raw: String): SignalMessage? {
             }
         }
         "stream_stats" -> SignalMessage.StreamStats(
+            hostMetrics = obj["metrics"] as? JsonObject,
             captureFps = obj.float("capture_fps"),
             encodeFps = obj.float("encode_fps"),
             bitrateKbps = obj.int("bitrate_kbps"),
@@ -222,6 +224,7 @@ fun computeBitrateKbps(
 }
 
 data class StreamStats(
+    val diagnostics: Map<String, String> = emptyMap(),
     /** Receive FPS (decoded by WebRTC). */
     val fps: Int? = null,
     val bitrateKbps: Int? = null,
@@ -321,7 +324,7 @@ class StreamStatsTracker {
             lastFramesTimeMs = timeMs
         }
         val fps = reportedFps ?: derivedFps
-        val ping = (roundTripTimeMs ?: jitterMs)
+        val ping = roundTripTimeMs
             ?.takeIf { it.isFinite() && it >= 0.0 }
             ?.roundToInt()
         val jitter = jitterMs?.takeIf { it.isFinite() && it >= 0.0 }?.roundToInt()

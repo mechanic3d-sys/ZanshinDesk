@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{client_async, MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::error::HostError;
@@ -170,6 +170,7 @@ pub type HostSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[derive(Clone)]
 pub struct HostApi {
     http: Client,
+    dial: crate::dial::Dialer,
     server: Url,
 }
 
@@ -181,7 +182,7 @@ impl HostApi {
             .user_agent(USER_AGENT)
             .build()
             .map_err(|_| HostError::network("http_client_init"))?;
-        Ok(Self { http, server })
+        Ok(Self { http, server, dial: Default::default() })
     }
 
     pub fn server(&self) -> &Url {
@@ -201,15 +202,46 @@ impl HostApi {
         (status, body)
     }
 
-    fn network_error(error: &reqwest::Error) -> HostError {
-        let detail = if error.is_timeout() {
-            "timeout"
-        } else if error.is_connect() {
-            "connect"
-        } else {
-            "request"
+    // Keep reqwest's request builder and response decoders. HTTP/1 is sent
+    // exactly once on the same socket that completed the winning handshake.
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, HostError> {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full, Limited};
+        use hyper_util::rt::TokioIo;
+
+        let request = builder.build().map_err(|_| HostError::network("request"))?;
+        let url = request.url();
+        let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        let bytes = match request.body() {
+            None => Bytes::new(),
+            Some(b) => Bytes::copy_from_slice(b.as_bytes().ok_or_else(|| HostError::network("body"))?),
         };
-        HostError::network(detail)
+        let mut outgoing = hyper::Request::builder()
+            .method(request.method().clone())
+            .uri(path)
+            .header("Host", host)
+            .header("User-Agent", USER_AGENT)
+            .header("Connection", "close")
+            .body(Full::new(bytes)).map_err(|_| HostError::network("request"))?;
+        outgoing.headers_mut().extend(request.headers().clone());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let stream = self.dial.open(url).await.map_err(|_| HostError::network("dns_tcp_tls"))?;
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await.map_err(|_| HostError::network("http"))?;
+            let transfer = async {
+                let response = sender.send_request(outgoing).await.map_err(|_| HostError::network("request"))?;
+                let (parts, body) = response.into_parts();
+                let data = Limited::new(body, 2 * 1024 * 1024).collect().await
+                    .map_err(|_| HostError::network("response"))?.to_bytes();
+                Ok(reqwest::Response::from(hyper::Response::from_parts(parts, reqwest::Body::from(data))))
+            };
+            tokio::pin!(transfer);
+            tokio::select! {
+                result = &mut transfer => result,
+                _ = connection => transfer.await,
+            }
+        }).await.map_err(|_| HostError::network("timeout"))?
     }
 
     /// Redeems a one-time pairing code and registers this computer.
@@ -220,13 +252,8 @@ impl HostApi {
         hostname: &str,
     ) -> Result<RegisterResponse, HostError> {
         let url = api_url(&self.server, "/api/v1/hosts/register")?;
-        let response = self
-            .http
-            .post(url)
-            .json(&register_body(pairing_code, name, hostname))
-            .send()
-            .await
-            .map_err(|error| Self::network_error(&error))?;
+        let response = self.send(self.http.post(url)
+            .json(&register_body(pairing_code, name, hostname))).await?;
 
         if response.status() != StatusCode::CREATED {
             let (status, body) = Self::read_error(response).await;
@@ -283,12 +310,7 @@ impl HostApi {
 
     async fn get_host(&self, path: &str, token: &str) -> Result<reqwest::Response, HostError> {
         let url = api_url(&self.server, path)?;
-        self.http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|error| Self::network_error(&error))
+        self.send(self.http.get(url).bearer_auth(token)).await
     }
 
     async fn post_host(
@@ -302,10 +324,7 @@ impl HostApi {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        request
-            .send()
-            .await
-            .map_err(|error| Self::network_error(&error))
+        self.send(request).await
     }
 
     /// Returns the computer registered for this host token.
@@ -395,7 +414,10 @@ impl HostApi {
             .headers_mut()
             .insert("User-Agent", USER_AGENT.parse().expect("static user agent"));
 
-        match tokio::time::timeout(Duration::from_secs(15), connect_async(request)).await {
+        match tokio::time::timeout(Duration::from_secs(15), async {
+            let stream = self.dial.open(&url).await?;
+            client_async(request, stream).await
+        }).await {
             Ok(Ok((socket, response))) => {
                 if response.status() == StatusCode::SWITCHING_PROTOCOLS {
                     Ok(socket)
@@ -690,6 +712,17 @@ mod tests {
             api.disconnect("wrong").await.unwrap_err(),
             HostError::TokenRejected
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_reconnects_after_close() {
+        let (server, _state) = spawn_mock().await;
+        let api = HostApi::new(server).unwrap();
+        for _ in 0..2 {
+            let mut socket = api.connect_socket("host-secret-token").await.unwrap();
+            assert!(socket.next().await.unwrap().unwrap().to_string().contains("connected"));
+            close_socket(&mut socket).await;
+        }
     }
 
     #[tokio::test]

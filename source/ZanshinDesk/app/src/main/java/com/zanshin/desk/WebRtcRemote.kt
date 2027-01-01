@@ -110,6 +110,12 @@ class WebRtcRemoteConnection(
     private var activeTrack: VideoTrack? = null
 
     private val channelLock = Any()
+    private var motion: DataChannel? = null
+    private var inputEpoch = 0L
+    private var inputSeq = 0L
+    private var travelX = 0.0
+    private var travelY = 0.0
+    @Volatile private var motionSupported = false
 
     @Volatile
     private var controlChannel: DataChannel? = null
@@ -168,9 +174,28 @@ class WebRtcRemoteConnection(
                 return@synchronized false
             }
             runCatching {
-                channel.send(
-                    DataChannel.Buffer(ByteBuffer.wrap(json.toByteArray(Charsets.UTF_8)), false)
+                fun transmit(target: DataChannel, payload: String) = target.send(
+                    DataChannel.Buffer(ByteBuffer.wrap(payload.toByteArray(Charsets.UTF_8)), false)
                 )
+                if (!motionSupported) return@runCatching transmit(channel, json)
+                val obj = org.json.JSONObject(json)
+                val type = obj.optString("type")
+                val moving = type == "mouse_move_relative"
+                val barrier = type == "mouse_button" || type == "mouse_move"
+                if (!moving && !barrier) return@runCatching transmit(channel, json)
+                if (moving) {
+                    travelX += obj.getDouble("dx")
+                    travelY += obj.getDouble("dy")
+                }
+                val nextEpoch = if (barrier) inputEpoch + 1 else inputEpoch
+                val payload = obj.put("seq", ++inputSeq).put("epoch", nextEpoch)
+                    .put("travelX", travelX).put("travelY", travelY).toString()
+                val fast = motion
+                if (moving && fast != null && fast.state() == DataChannel.State.OPEN &&
+                    transmit(fast, payload)) return@runCatching true
+                val sent = transmit(channel, payload)
+                if (sent) inputEpoch = nextEpoch
+                sent
             }.getOrDefault(false)
         }
     }
@@ -282,6 +307,7 @@ class WebRtcRemoteConnection(
         var sessionCreated = false
         var reachedConnected = false
         var dataChannel: DataChannel? = null
+        var motionChannel: DataChannel? = null
         var ticker: Job? = null
         var disconnectJob: Job? = null
         var pausedByHost = false
@@ -296,6 +322,8 @@ class WebRtcRemoteConnection(
         val remoteCandidateLock = Any()
         val pendingRemoteCandidates = mutableListOf<IceCandidatePayload>()
         val statsTracker = StreamStatsTracker()
+        var previous: RawStatsSample? = null
+        var hostMetrics = emptyMap<String,String>()
 
         fun emitState(state: ConnectionState) {
             if (!finished.get()) onState(state)
@@ -321,7 +349,8 @@ class WebRtcRemoteConnection(
                     encoder = encoderName,
                     hardware = encoderHardware,
                     captureFps = hostCaptureFps,
-                    encodeFps = hostEncodeFps
+                    encodeFps = hostEncodeFps,
+                    diagnostics = hostMetrics + latestStats.diagnostics
                 )
             )
         }
@@ -441,7 +470,21 @@ class WebRtcRemoteConnection(
             }.getOrNull()
             if (dc != null) {
                 dataChannel = dc
-                synchronized(channelLock) { controlChannel = dc }
+                motionChannel = runCatching {
+                    pc.createDataChannel("motion", DataChannel.Init().apply {
+                        ordered = false
+                        maxRetransmits = 0
+                    })
+                }.getOrNull()
+                synchronized(channelLock) {
+                    motion = motionChannel
+                    motionSupported = false
+                    inputEpoch = 0L
+                    inputSeq = 0L
+                    travelX = 0.0
+                    travelY = 0.0
+                    controlChannel = dc
+                }
                 dc.registerObserver(object : DataChannel.Observer {
                     override fun onBufferedAmountChange(previousAmount: Long) {}
 
@@ -598,6 +641,12 @@ class WebRtcRemoteConnection(
                 }
 
                 is SignalMessage.StreamStats -> {
+                    motionSupported = message.hostMetrics?.get("motion")?.toString() == "1"
+                    hostMetrics = mapOf("capture" to "Захват с ожиданием", "conversion" to "Конвертация",
+                        "encode" to "Кодирование", "queue" to "Очередь ПК").map { (key, title) ->
+                        val n = message.hostMetrics?.get(key)?.toString()?.toDoubleOrNull()
+                        title to (if (n == null) "—" else if (key == "queue") n.toInt().toString() else "%.2f мс".format(n))
+                    }.toMap()
                     message.captureFps?.let { hostCaptureFps = it.roundToInt() }
                     message.encodeFps?.let { hostEncodeFps = it.roundToInt() }
                     if (reachedConnected) emitConnected()
@@ -756,7 +805,24 @@ class WebRtcRemoteConnection(
                                         codec = sample.codec,
                                         packetsReceived = sample.packetsReceived
                                     )
-                                    events.trySend(AttemptEvent.Stats(stats))
+                                    val old = previous?.video
+                                    val current = sample.video
+                                    fun delta(key: String): Double? {
+                                        val before = (old?.get(key) as? Number)?.toDouble() ?: return null
+                                        val after = (current?.get(key) as? Number)?.toDouble() ?: return null
+                                        return (after - before).takeIf { it.isFinite() && it >= 0 }
+                                    }
+                                    fun average(sum: String, count: String): String {
+                                        val n = delta(count)?.takeIf { it > 0 } ?: return "—"
+                                        return "%.2f мс".format((delta(sum) ?: return "—") * 1000 / n)
+                                    }
+                                    previous = sample
+                                    events.trySend(AttemptEvent.Stats(stats.copy(diagnostics = mapOf(
+                                        "Маршрут" to sample.route,
+                                        "Декодер" to (current?.get("decoderImplementation")?.toString() ?: "—"),
+                                        "Декодирование" to average("totalDecodeTime", "framesDecoded"),
+                                        "Буфер" to average("jitterBufferDelay", "jitterBufferEmittedCount")
+                                    ))))
                                 }
                             }
                         }
@@ -788,7 +854,13 @@ class WebRtcRemoteConnection(
                 val dc = dataChannel
                 dataChannel = null
                 if (dc != null) {
-                    synchronized(channelLock) { if (controlChannel === dc) controlChannel = null }
+                    synchronized(channelLock) {
+                        if (controlChannel === dc) {
+                            controlChannel = null
+                            motion = null
+                        }
+                    }
+                    runCatching { motionChannel?.dispose() }
                     runCatching { dc.unregisterObserver() }
                     runCatching { dc.dispose() }
                 }
@@ -843,6 +915,7 @@ class WebRtcRemoteConnection(
 }
 
 private data class RawStatsSample(
+    val video: Map<String, Any?>?, val route: String,
     val bytesReceived: Long?,
     val framesPerSecond: Double?,
     val jitterMs: Double?,
@@ -861,7 +934,8 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
     var bytes: Long? = null
     var fps: Double? = null
     var jitterMs: Double? = null
-    var rttMs: Double? = null
+    var video: Map<String, Any?>? = null
+    val rttMs: Double?
     var frameWidth: Int? = null
     var frameHeight: Int? = null
     var framesDecoded: Long? = null
@@ -882,6 +956,7 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
                 val kind = (stat.members["kind"] ?: stat.members["mediaType"]) as? String
                 if (kind != null && kind != "video") continue
                 if (bytes == null) {
+                    video = stat.members
                     bytes = (stat.members["bytesReceived"] as? Number)?.toLong()
                     fps = (stat.members["framesPerSecond"] as? Number)?.toDouble()
                     if (fps == null) {
@@ -908,23 +983,27 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
                 }
             }
 
-            "candidate-pair" -> {
-                val state = stat.members["state"] as? String
-                val nominated = stat.members["nominated"] as? Boolean
-                val selected = nominated == true || state == "succeeded"
-                if (selected) {
-                    val rtt = (stat.members["currentRoundTripTime"] as? Number)?.toDouble()
-                    if (rtt != null && rtt > 0.0) rttMs = rtt * 1000.0
-                }
-            }
-
-            "remote-inbound-rtp" -> {
-                val rtt = (stat.members["roundTripTime"] as? Number)?.toDouble()
-                if (rtt != null && rtt > 0.0 && rttMs == null) rttMs = rtt * 1000.0
-            }
         }
     }
+    val transports = report.statsMap.values.filter { it.type == "transport" }
+    val transport = video?.get("transportId")?.toString()?.let { report.statsMap[it] }
+        ?: transports.singleOrNull()
+    val pair = transport?.members?.get("selectedCandidatePairId")?.toString()
+        ?.let { report.statsMap[it] }?.members
+    rttMs = (pair?.get("currentRoundTripTime") as? Number)?.toDouble()?.times(1000)
+    val candidates = listOf("localCandidateId", "remoteCandidateId").mapNotNull { key ->
+        pair?.get(key)?.toString()?.let { report.statsMap[it]?.members }
+    }
+    val kinds = candidates.mapNotNull { it["candidateType"] as? String }
+    val route = when {
+        "relay" in kinds -> "TURN"
+        "srflx" in kinds -> "STUN-assisted"
+        kinds.size == 2 && kinds.all { it == "host" || it == "prflx" } -> "Direct"
+        else -> "—"
+    }
+    val protocol = candidates.firstOrNull()?.get("protocol")?.toString()?.uppercase() ?: "—"
     return RawStatsSample(
+        video = video, route = "$route / $protocol",
         bytesReceived = bytes,
         framesPerSecond = fps,
         jitterMs = jitterMs,

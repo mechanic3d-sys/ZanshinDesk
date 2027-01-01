@@ -214,9 +214,24 @@ fun ConnectionScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
-    val displayRefreshRate = remember(activity) {
-        runCatching { activity?.windowManager?.defaultDisplay?.refreshRate ?: 60f }
-            .getOrDefault(60f)
+    val display = activity?.windowManager?.defaultDisplay
+    val displayRefreshRate = display?.refreshRate ?: 0f
+    DisposableEffect(activity, settings.stream.fps) {
+        val window = activity?.window
+        val previous = window?.attributes?.preferredRefreshRate ?: 0f
+        val requested = settings.stream.fps
+        val rate = display?.let { screen -> screen.supportedModes.filter {
+            it.physicalWidth == screen.mode.physicalWidth &&
+                it.physicalHeight == screen.mode.physicalHeight
+        }.map { it.refreshRate }.filter { it >= requested - 1f }.minOrNull() }
+        if (window != null && requested > 60 && rate != null) {
+            window.attributes = window.attributes.apply { preferredRefreshRate = rate }
+        }
+        onDispose {
+            if (window != null && requested > 60 && rate != null) {
+                window.attributes = window.attributes.apply { preferredRefreshRate = previous }
+            }
+        }
     }
 
     val gestureConfig = remember(density) {
@@ -1058,7 +1073,8 @@ private fun StreamStatsOverlay(
             }
         }
         add("Битрейт (факт / цель)" to bitrateText)
-        add("Задержка (RTT)" to (state.pingMs?.let { "$it мс" } ?: "—"))
+        state.diagnostics.forEach { (key, value) -> add(key to value) }
+        add("Сеть (RTT)" to (state.pingMs?.let { "$it мс" } ?: "—"))
         val lossText = buildString {
             append(state.packetsLost?.toString() ?: "—")
             state.packetLossPercent?.let { append(" ($it%)") }
@@ -1078,7 +1094,7 @@ private fun StreamStatsOverlay(
     }
     GlassCard(modifier.widthIn(min = 240.dp, max = 320.dp), 18.dp) {
         Column(
-            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(

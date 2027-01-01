@@ -375,3 +375,19 @@ mod tests {
         assert!(out[0] > 40 && out[0] < 100);
     }
 }
+
+#[test]
+#[ignore = "run on the target CPU with --release --ignored --nocapture"]
+fn profile_1080p_conversion() {
+    let source = vec![127u8; 1920 * 1080 * 4];
+    let mut dst = Vec::new();
+    let mut times = Vec::new();
+    for _ in 0..90 {
+        let start = std::time::Instant::now();
+        bgra_to_nv12_tight(std::hint::black_box(&source), 1920, 1080, &mut dst);
+        std::hint::black_box(&dst);
+        times.push(start.elapsed());
+    }
+    times.sort();
+    eprintln!("1080p NV12 p50={:?} p95={:?}", times[45], times[85]);
+}

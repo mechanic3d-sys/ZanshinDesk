@@ -24,7 +24,7 @@ pub use super::encoder::EncodedPacket;
 use super::encoder::{auto_bitrate_bps, new_h264_encoder_for, H264Encoder};
 use super::nv12::bgra_to_nv12_scaled;
 
-const OUTPUT_QUEUE: usize = 8;
+const OUTPUT_QUEUE: usize = 2;
 pub const DEFAULT_FPS: u32 = 60;
 /// FPS values offered by the viewer. `0` in [StreamSettings] means Auto and
 /// resolves to [DEFAULT_FPS]. Encoder fallback uses this ordered set.
@@ -140,6 +140,7 @@ pub enum PipelineEvent {
         capture_fps: f32,
         bitrate_kbps: u32,
         dropped: u64,
+        metrics: serde_json::Value,
     },
     Warning {
         message: String,
@@ -369,25 +370,21 @@ fn forward_packets(
 ) -> Result<bool, ()> {
     let mut encoded_any = false;
     for packet in packets {
-        if packet.keyframe {
-            *force_keyframe = false;
+        if *force_keyframe && !packet.keyframe {
+            *dropped += 1;
+            continue;
         }
-        encoded_any = true;
-        *stat_bytes += packet.data.len();
+        let bytes = packet.data.len();
         match packet_tx.try_send(packet) {
-            Ok(()) => {}
-            Err(tokio_mpsc::error::TrySendError::Full(dropped_packet)) => {
-                if dropped_packet.keyframe {
-                    // Keyframes are rare and important; keep the newest one if
-                    // the queue frees up immediately.
-                    if let Ok(permit) = packet_tx.try_reserve() {
-                        permit.send(dropped_packet);
-                    } else {
-                        *dropped += 1;
-                    }
-                } else {
-                    *dropped += 1;
-                }
+            Ok(()) => {
+                *force_keyframe = false;
+                *stat_bytes += bytes;
+                encoded_any = true;
+            }
+            Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                // Invalidate the GOP. Never forward a dependent picture past a gap.
+                *force_keyframe = true;
+                *dropped += 1;
             }
             Err(tokio_mpsc::error::TrySendError::Closed(_)) => return Err(()),
         }
@@ -454,6 +451,25 @@ fn run_pipeline(
     let mut stat_bytes = 0usize;
     let mut dropped = 0u64;
     let started = Instant::now();
+    let mut capture_ms = 0.0;
+    let mut convert_ms = 0.0;
+    let mut encode_ms = 0.0;
+    let mut completed = 0u32;
+    let mut submitted = std::collections::VecDeque::<(i64, Instant)>::new();
+    macro_rules! deliver {
+        ($items:expr) => {{
+            let outputs = $items;
+            for packet in &outputs {
+                if let Some(idx) = submitted.iter().position(|(pts, _)| *pts == packet.pts_ms) {
+                    let (_, time) = submitted.remove(idx).unwrap();
+                    encode_ms += time.elapsed().as_secs_f64() * 1000.0;
+                    completed += 1;
+                }
+            }
+            stat_frames += outputs.len() as u32;
+            forward_packets(outputs, &packet_tx, &mut stat_bytes, &mut dropped, &mut force_keyframe).is_ok()
+        }};
+    }
     let mut consecutive_encoder_errors = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
@@ -595,12 +611,21 @@ fn run_pipeline(
             next_due = Instant::now();
         }
 
+        match encoder.poll_output() {
+            Ok(outputs) => {
+                if !deliver!(outputs) { return; }
+            }
+            Err(message) => {
+                let _ = event_tx.send(PipelineEvent::Error { message });
+                return;
+            }
+        }
         // Frame pacing: `next_due` is anchored to the start of the previous
         // encode, so encoder latency no longer stretches the frame period.
         let now = Instant::now();
-        let keepalive_due = have_frame
+        let keepalive_due = packet_tx.capacity() > 0 && have_frame
             && last_encoded.map_or(true, |at| now.saturating_duration_since(at) >= KEEPALIVE);
-        let keyframe_repeat = have_frame && force_keyframe;
+        let keyframe_repeat = have_frame && force_keyframe && packet_tx.capacity() > 0 && now >= next_due;
         let must_repeat = keepalive_due || keyframe_repeat;
         let timeout = if must_repeat {
             Duration::ZERO
@@ -613,8 +638,14 @@ fn run_pipeline(
         let target_w = output_width as usize;
         let target_h = output_height as usize;
         let mut captured = false;
-        let capture_result = capture.next_frame(timeout, |bgra, pitch, sw, sh| {
+        let before_capture = Instant::now();
+        let mut captured_at = before_capture;
+        let wait = if submitted.is_empty() { timeout } else { timeout.min(Duration::from_millis(2)) };
+        let capture_result = capture.next_frame(wait, |bgra, pitch, sw, sh| {
+            captured_at = Instant::now();
+            capture_ms += before_capture.elapsed().as_secs_f64() * 1000.0;
             bgra_to_nv12_scaled(bgra, pitch, sw, sh, target_w, target_h, &mut nv12);
+            convert_ms += captured_at.elapsed().as_secs_f64() * 1000.0;
             captured = true;
         });
 
@@ -701,36 +732,36 @@ fn run_pipeline(
             }
         }
 
-        if should_encode {
+        if should_encode && packet_tx.capacity() == 0 {
+            // Skip raw frames before encoding, preserving all references.
+            if !encode_last {
+                std::mem::swap(&mut nv12, &mut last_nv12);
+                have_frame = true;
+            }
+            dropped += 1;
+            next_due = Instant::now() + frame_interval;
+            last_encoded = None;
+            std::thread::sleep(Duration::from_millis(2));
+        } else if should_encode {
             if force_keyframe {
                 let _ = encoder.request_keyframe();
             }
             let frame_start = Instant::now();
-            let pts_hns = started.elapsed().as_nanos() as i64 / 100;
+            let pts = if encode_last { frame_start } else { captured_at };
+            let pts_hns = pts.duration_since(started).as_nanos() as i64 / 100;
+            if submitted.len() >= 32 { submitted.pop_front(); }
+            submitted.push_back((pts_hns / 10_000, frame_start));
             let duration_hns = (10_000_000u64 / fps.max(1) as u64).max(1) as i64;
             let data: &[u8] = if encode_last { &last_nv12 } else { &nv12 };
             match encoder.encode_frame(data, pts_hns, duration_hns) {
                 Ok(packets) => {
                     consecutive_encoder_errors = 0;
-                    match forward_packets(
-                        packets,
-                        &packet_tx,
-                        &mut stat_bytes,
-                        &mut dropped,
-                        &mut force_keyframe,
-                    ) {
-                        Ok(encoded_any) => {
-                            if encoded_any {
-                                stat_frames += 1;
-                                last_encoded = Some(Instant::now());
-                                if !encode_last {
-                                    std::mem::swap(&mut nv12, &mut last_nv12);
-                                }
-                                have_frame = true;
-                            }
-                        }
-                        Err(()) => return,
+                    last_encoded = Some(Instant::now());
+                    if !encode_last {
+                        std::mem::swap(&mut nv12, &mut last_nv12);
                     }
+                    have_frame = true;
+                    if !deliver!(packets) { return; }
                 }
                 Err(error) => {
                     consecutive_encoder_errors += 1;
@@ -783,7 +814,18 @@ fn run_pipeline(
                 capture_fps: stat_capture_frames as f32 / seconds,
                 bitrate_kbps: ((stat_bytes as f32 * 8.0) / seconds / 1000.0) as u32,
                 dropped,
+                metrics: serde_json::json!({
+                    "capture": (stat_capture_frames > 0).then(|| capture_ms / stat_capture_frames as f64),
+                    "conversion": (stat_capture_frames > 0).then(|| convert_ms / stat_capture_frames as f64),
+                    "encode": (completed > 0).then(|| encode_ms / completed as f64),
+                    "queue": OUTPUT_QUEUE - packet_tx.capacity(),
+                    "motion": 1,
+                }),
             });
+            capture_ms = 0.0;
+            convert_ms = 0.0;
+            encode_ms = 0.0;
+            completed = 0;
             stat_window_start = Instant::now();
             stat_frames = 0;
             stat_capture_frames = 0;
@@ -813,6 +855,22 @@ fn emit_started(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_gap_requires_idr() {
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let mut force = false;
+        let mut dropped = 0;
+        let mut bytes = 0;
+        for (i, keyframe) in [true, false, false, true].into_iter().enumerate() {
+            let frame = EncodedPacket { data: bytes::Bytes::new(), keyframe, pts_ms: i as i64 };
+            forward_packets(vec![frame], &tx, &mut bytes, &mut dropped, &mut force).unwrap();
+            if i == 1 { assert!(force); rx.try_recv().unwrap(); }
+        }
+        assert_eq!(dropped, 2);
+        assert_eq!(rx.try_recv().unwrap().pts_ms, 3);
+        assert!(!force);
+    }
 
     #[test]
     fn fit_dimensions_preserves_aspect_and_never_upscales() {
