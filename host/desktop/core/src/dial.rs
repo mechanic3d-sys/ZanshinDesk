@@ -7,8 +7,14 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, time::{sleep, timeout}};
-use tokio_rustls::{rustls::{self, pki_types::ServerName}, TlsConnector};
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+use tokio_rustls::{
+    rustls::{self, pki_types::ServerName},
+    TlsConnector,
+};
 use tokio_tungstenite::MaybeTlsStream;
 use url::Url;
 
@@ -50,19 +56,27 @@ async fn race<T, F: Future<Output = io::Result<T>>>(
 
 impl Dialer {
     pub async fn open(&self, url: &Url) -> io::Result<Stream> {
-        let host = url.host_str().ok_or(io::ErrorKind::InvalidInput)?
+        let host = url
+            .host_str()
+            .ok_or(io::ErrorKind::InvalidInput)?
             .trim_matches(&['[', ']'][..]);
-        let port = url.port_or_known_default().ok_or(io::ErrorKind::InvalidInput)?;
+        let port = url
+            .port_or_known_default()
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let mut seen = std::collections::HashSet::new();
-        let mut addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?
-            .filter(|addr| seen.insert(*addr)).collect();
+        let mut addresses: Vec<_> = tokio::net::lookup_host((host, port))
+            .await?
+            .filter(|addr| seen.insert(*addr))
+            .collect();
         prioritize(&mut addresses, *self.0.lock().unwrap());
         let provider = rustls::crypto::ring::default_provider();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions().map_err(io::Error::other)?
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
             .with_root_certificates(rustls::RootCertStore::from_iter(
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            )).with_no_client_auth();
+            ))
+            .with_no_client_auth();
         let tls = TlsConnector::from(Arc::new(config));
         let result = race(addresses, |addr| {
             let tls = tls.clone();
@@ -76,7 +90,8 @@ impl Dialer {
                     .map_err(|_| io::ErrorKind::InvalidInput)?;
                 Ok(MaybeTlsStream::Rustls(tls.connect(name, tcp).await?))
             }
-        }).await;
+        })
+        .await;
         *self.0.lock().unwrap() = result.as_ref().ok().map(|(a, _)| (a.ip(), Instant::now()));
         result.map(|(_, stream)| stream)
     }
@@ -86,7 +101,10 @@ impl Dialer {
 mod tests {
     use super::*;
     fn ips() -> Vec<SocketAddr> {
-        vec!["127.0.0.1:443".parse().unwrap(), "127.0.0.2:443".parse().unwrap()]
+        vec![
+            "127.0.0.1:443".parse().unwrap(),
+            "127.0.0.2:443".parse().unwrap(),
+        ]
     }
     #[tokio::test]
     async fn stalled_handshake_and_refused_address() {
@@ -94,16 +112,26 @@ mod tests {
             let list = ips();
             let first = list[0];
             let result = race(list, |addr| async move {
-                if addr != first { return Ok(42); }
-                if stall { std::future::pending::<()>().await; }
+                if addr != first {
+                    return Ok(42);
+                }
+                if stall {
+                    std::future::pending::<()>().await;
+                }
                 Err(io::ErrorKind::ConnectionRefused.into())
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             assert_eq!(result, (ips()[1], 42));
         }
     }
     #[tokio::test]
     async fn no_valid_route() {
-        assert!(race(ips(), |_| async { Err::<(),_>(io::ErrorKind::InvalidData.into()) }).await.is_err());
+        assert!(race(ips(), |_| async {
+            Err::<(), _>(io::ErrorKind::InvalidData.into())
+        })
+        .await
+        .is_err());
     }
     #[test]
     fn updated_dns_and_network() {

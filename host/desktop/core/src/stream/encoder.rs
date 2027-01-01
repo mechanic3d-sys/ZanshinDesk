@@ -381,7 +381,8 @@ impl H264Encoder {
 
         // Optional per-driver setting. Baseline profile also excludes B pictures.
         let _ = encoder.set_codec_u32(
-            &windows::Win32::Media::MediaFoundation::CODECAPI_AVEncMPVDefaultBPictureCount, 0,
+            &windows::Win32::Media::MediaFoundation::CODECAPI_AVEncMPVDefaultBPictureCount,
+            0,
         );
         unsafe {
             encoder

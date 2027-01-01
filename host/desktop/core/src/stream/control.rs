@@ -602,13 +602,23 @@ impl InputSession {
     }
 
     pub fn motion(&mut self, value: &Value) {
-        if value["type"] != "mouse_move_relative" { return; }
+        if value["type"] != "mouse_move_relative" {
+            return;
+        }
         let (Some(epoch), Some(seq)) = (value["epoch"].as_u64(), value["seq"].as_u64()) else {
             return;
         };
-        if seq <= self.seq || epoch < self.epoch { return; }
+        if seq <= self.seq || epoch < self.epoch {
+            return;
+        }
         if epoch > self.epoch {
-            if self.future.as_ref().and_then(|v| v["seq"].as_u64()).unwrap_or(0) < seq {
+            if self
+                .future
+                .as_ref()
+                .and_then(|v| v["seq"].as_u64())
+                .unwrap_or(0)
+                < seq
+            {
                 self.future = Some(value.clone());
             }
             return;
@@ -622,7 +632,9 @@ impl InputSession {
             self.motion(value);
             return;
         }
-        let Some(event) = parse_control_event(value) else { return; };
+        let Some(event) = parse_control_event(value) else {
+            return;
+        };
         if let Some(epoch) = value["epoch"].as_u64() {
             self.move_to(value);
             self.epoch = epoch;
@@ -631,29 +643,44 @@ impl InputSession {
         match &event {
             ControlEvent::Key { vk, action } => {
                 self.keys.retain(|k| k != vk);
-                if *action == ButtonAction::Down { self.keys.push(*vk); }
+                if *action == ButtonAction::Down {
+                    self.keys.push(*vk);
+                }
             }
             ControlEvent::MouseButton { button, action, .. } => {
                 self.buttons.retain(|b| b != button);
-                if *action == ButtonAction::Down { self.buttons.push(*button); }
+                if *action == ButtonAction::Down {
+                    self.buttons.push(*button);
+                }
             }
             _ => {}
         }
         execute_event(event);
-        if let Some(next) = self.future.take() { self.motion(&next); }
+        if let Some(next) = self.future.take() {
+            self.motion(&next);
+        }
     }
 
     pub fn release(&mut self) {
         for vk in self.keys.drain(..) {
-            execute_event(ControlEvent::Key { vk, action: ButtonAction::Up });
+            execute_event(ControlEvent::Key {
+                vk,
+                action: ButtonAction::Up,
+            });
         }
         for button in self.buttons.drain(..) {
-            execute_event(ControlEvent::MouseButton { button, action: ButtonAction::Up, point: None });
+            execute_event(ControlEvent::MouseButton {
+                button,
+                action: ButtonAction::Up,
+                point: None,
+            });
         }
         self.future = None;
     }
 }
 
 impl Drop for InputSession {
-    fn drop(&mut self) { self.release(); }
+    fn drop(&mut self) {
+        self.release();
+    }
 }

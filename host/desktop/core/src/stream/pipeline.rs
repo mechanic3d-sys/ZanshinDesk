@@ -467,7 +467,14 @@ fn run_pipeline(
                 }
             }
             stat_frames += outputs.len() as u32;
-            forward_packets(outputs, &packet_tx, &mut stat_bytes, &mut dropped, &mut force_keyframe).is_ok()
+            forward_packets(
+                outputs,
+                &packet_tx,
+                &mut stat_bytes,
+                &mut dropped,
+                &mut force_keyframe,
+            )
+            .is_ok()
         }};
     }
     let mut consecutive_encoder_errors = 0u32;
@@ -613,7 +620,9 @@ fn run_pipeline(
 
         match encoder.poll_output() {
             Ok(outputs) => {
-                if !deliver!(outputs) { return; }
+                if !deliver!(outputs) {
+                    return;
+                }
             }
             Err(message) => {
                 let _ = event_tx.send(PipelineEvent::Error { message });
@@ -623,9 +632,11 @@ fn run_pipeline(
         // Frame pacing: `next_due` is anchored to the start of the previous
         // encode, so encoder latency no longer stretches the frame period.
         let now = Instant::now();
-        let keepalive_due = packet_tx.capacity() > 0 && have_frame
+        let keepalive_due = packet_tx.capacity() > 0
+            && have_frame
             && last_encoded.map_or(true, |at| now.saturating_duration_since(at) >= KEEPALIVE);
-        let keyframe_repeat = have_frame && force_keyframe && packet_tx.capacity() > 0 && now >= next_due;
+        let keyframe_repeat =
+            have_frame && force_keyframe && packet_tx.capacity() > 0 && now >= next_due;
         let must_repeat = keepalive_due || keyframe_repeat;
         let timeout = if must_repeat {
             Duration::ZERO
@@ -640,7 +651,11 @@ fn run_pipeline(
         let mut captured = false;
         let before_capture = Instant::now();
         let mut captured_at = before_capture;
-        let wait = if submitted.is_empty() { timeout } else { timeout.min(Duration::from_millis(2)) };
+        let wait = if submitted.is_empty() {
+            timeout
+        } else {
+            timeout.min(Duration::from_millis(2))
+        };
         let capture_result = capture.next_frame(wait, |bgra, pitch, sw, sh| {
             captured_at = Instant::now();
             capture_ms += before_capture.elapsed().as_secs_f64() * 1000.0;
@@ -747,9 +762,15 @@ fn run_pipeline(
                 let _ = encoder.request_keyframe();
             }
             let frame_start = Instant::now();
-            let pts = if encode_last { frame_start } else { captured_at };
+            let pts = if encode_last {
+                frame_start
+            } else {
+                captured_at
+            };
             let pts_hns = pts.duration_since(started).as_nanos() as i64 / 100;
-            if submitted.len() >= 32 { submitted.pop_front(); }
+            if submitted.len() >= 32 {
+                submitted.pop_front();
+            }
             submitted.push_back((pts_hns / 10_000, frame_start));
             let duration_hns = (10_000_000u64 / fps.max(1) as u64).max(1) as i64;
             let data: &[u8] = if encode_last { &last_nv12 } else { &nv12 };
@@ -761,7 +782,9 @@ fn run_pipeline(
                         std::mem::swap(&mut nv12, &mut last_nv12);
                     }
                     have_frame = true;
-                    if !deliver!(packets) { return; }
+                    if !deliver!(packets) {
+                        return;
+                    }
                 }
                 Err(error) => {
                     consecutive_encoder_errors += 1;
@@ -863,9 +886,16 @@ mod tests {
         let mut dropped = 0;
         let mut bytes = 0;
         for (i, keyframe) in [true, false, false, true].into_iter().enumerate() {
-            let frame = EncodedPacket { data: bytes::Bytes::new(), keyframe, pts_ms: i as i64 };
+            let frame = EncodedPacket {
+                data: bytes::Bytes::new(),
+                keyframe,
+                pts_ms: i as i64,
+            };
             forward_packets(vec![frame], &tx, &mut bytes, &mut dropped, &mut force).unwrap();
-            if i == 1 { assert!(force); rx.try_recv().unwrap(); }
+            if i == 1 {
+                assert!(force);
+                rx.try_recv().unwrap();
+            }
         }
         assert_eq!(dropped, 2);
         assert_eq!(rx.try_recv().unwrap().pts_ms, 3);
