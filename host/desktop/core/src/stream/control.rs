@@ -14,8 +14,12 @@
 //! - `{"type":"key","vk":13,"action":"down"|"up"|"tap"}` (Windows virtual-key code)
 //! - `{"type":"text","text":"Привет"}` (Unicode text input)
 //! - `{"type":"ping","t":123}` (liveness probe, no input is injected)
+//! - `{"type":"settings","fps":60,"bitrate_kbps":0,"max_width":1920,"max_height":1080,"prefer_quality":false}`
+//!   (viewer stream settings; parsed separately with [`parse_stream_settings`])
 
 use serde_json::Value;
+
+use super::pipeline::StreamSettings;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -123,6 +127,49 @@ pub fn parse_control_event(value: &Value) -> Option<ControlEvent> {
         "ping" => Some(ControlEvent::Ping),
         _ => None,
     }
+}
+
+/// Parses a viewer `settings` message into normalized stream parameters.
+/// Returns `None` for every non-settings message so the caller can route it to
+/// the input injector instead.
+pub fn parse_stream_settings(value: &Value) -> Option<StreamSettings> {
+    if value.get("type")?.as_str()? != "settings" {
+        return None;
+    }
+    let fps = value
+        .get("fps")
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .clamp(15, 120) as u32;
+    let bitrate_kbps = value
+        .get("bitrate_kbps")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(60_000) as u32;
+    let max_width = value
+        .get("max_width")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(7680) as u32;
+    let max_height = value
+        .get("max_height")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(4320) as u32;
+    let prefer_quality = value
+        .get("prefer_quality")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(
+        StreamSettings {
+            fps,
+            bitrate_bps: bitrate_kbps.saturating_mul(1000),
+            prefer_quality,
+            max_width,
+            max_height,
+        }
+        .normalized(),
+    )
 }
 
 /// Handles one JSON control message. Returns `true` when the message was
@@ -402,5 +449,55 @@ mod tests {
         // `ping` is recognized and injects nothing.
         assert!(handle_control_message(&json!({"type": "ping", "t": 1})));
         assert!(!handle_control_message(&json!({"type": "unknown"})));
+    }
+
+    #[test]
+    fn parses_and_normalizes_viewer_stream_settings() {
+        assert_eq!(
+            parse_stream_settings(&json!({
+                "type": "settings",
+                "fps": 60,
+                "bitrate_kbps": 8000,
+                "max_width": 1920,
+                "max_height": 1080,
+                "prefer_quality": true
+            })),
+            Some(StreamSettings {
+                fps: 60,
+                bitrate_bps: 8_000_000,
+                prefer_quality: true,
+                max_width: 1920,
+                max_height: 1080,
+            })
+        );
+        assert_eq!(
+            parse_stream_settings(&json!({"type": "settings", "fps": 999, "bitrate_kbps": 0})),
+            Some(StreamSettings {
+                fps: 120,
+                bitrate_bps: 0,
+                prefer_quality: false,
+                max_width: 0,
+                max_height: 0,
+            })
+        );
+        // Resolution is either a complete even box or native.
+        assert_eq!(
+            parse_stream_settings(&json!({
+                "type": "settings", "max_width": 1281, "max_height": 721
+            }))
+            .unwrap()
+            .max_width,
+            1280
+        );
+        assert_eq!(
+            parse_stream_settings(&json!({
+                "type": "settings", "max_width": 1280, "max_height": 0
+            }))
+            .unwrap()
+            .max_width,
+            0
+        );
+        assert!(parse_stream_settings(&json!({"type": "mouse_move", "x": 0.1, "y": 0.2})).is_none());
+        assert!(parse_stream_settings(&json!({})).is_none());
     }
 }

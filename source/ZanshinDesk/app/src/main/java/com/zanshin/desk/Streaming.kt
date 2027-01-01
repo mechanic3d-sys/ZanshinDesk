@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
@@ -45,6 +46,8 @@ sealed interface SignalMessage {
         val height: Int? = null,
         val fps: Int? = null,
         val encoder: String? = null,
+        val hardware: Boolean? = null,
+        val bitrateKbps: Int? = null,
         val message: String? = null
     ) : SignalMessage
 
@@ -62,6 +65,9 @@ private fun JsonObject.string(key: String): String? =
 
 private fun JsonObject.int(key: String): Int? =
     string(key)?.toIntOrNull()
+
+private fun JsonObject.bool(key: String): Boolean? =
+    (this[key] as? JsonPrimitive)?.booleanOrNull
 
 /** Разбирает входящее сообщение сигнального WebSocket (от backend или Host). */
 fun parseSignalMessage(raw: String): SignalMessage? {
@@ -87,6 +93,8 @@ fun parseSignalMessage(raw: String): SignalMessage? {
                     height = obj.int("height"),
                     fps = obj.int("fps"),
                     encoder = obj.string("encoder"),
+                    hardware = obj.bool("hardware"),
+                    bitrateKbps = obj.int("bitrate_kbps"),
                     message = obj.string("message")
                 )
             }
@@ -198,17 +206,26 @@ data class StreamStats(
     val bitrateKbps: Int? = null,
     val pingMs: Int? = null,
     val videoWidth: Int? = null,
-    val videoHeight: Int? = null
+    val videoHeight: Int? = null,
+    val framesDecoded: Long? = null,
+    val framesDropped: Long? = null,
+    val jitterMs: Int? = null,
+    val packetsLost: Long? = null,
+    val codec: String? = null
 )
 
 /** Накапливает дельту `bytesReceived` между тиками статистики WebRTC. */
 class StreamStatsTracker {
     private var lastBytes: Long? = null
     private var lastTimeMs: Long? = null
+    private var lastFramesDecoded: Long? = null
+    private var lastFramesTimeMs: Long? = null
 
     fun reset() {
         lastBytes = null
         lastTimeMs = null
+        lastFramesDecoded = null
+        lastFramesTimeMs = null
     }
 
     fun onSample(
@@ -218,25 +235,249 @@ class StreamStatsTracker {
         jitterMs: Double?,
         timeMs: Long,
         frameWidth: Int? = null,
-        frameHeight: Int? = null
+        frameHeight: Int? = null,
+        framesDecoded: Long? = null,
+        framesDropped: Long? = null,
+        packetsLost: Long? = null,
+        codec: String? = null
     ): StreamStats {
         val bitrate = computeBitrateKbps(lastBytes, lastTimeMs, bytesReceived, timeMs)
         if (bytesReceived != null) {
             lastBytes = bytesReceived
             lastTimeMs = timeMs
         }
-        val fps = framesPerSecond?.takeIf { it.isFinite() && it >= 0.0 }?.roundToInt()
+        val reportedFps = framesPerSecond?.takeIf { it.isFinite() && it >= 0.0 }?.roundToInt()
+        val derivedFps = if (reportedFps == null && framesDecoded != null &&
+            lastFramesDecoded != null && lastFramesTimeMs != null && timeMs > lastFramesTimeMs!!
+        ) {
+            val deltaFrames = framesDecoded - lastFramesDecoded!!
+            val deltaMs = timeMs - lastFramesTimeMs!!
+            if (deltaFrames >= 0) (deltaFrames * 1000.0 / deltaMs).roundToInt() else null
+        } else {
+            null
+        }
+        if (framesDecoded != null) {
+            lastFramesDecoded = framesDecoded
+            lastFramesTimeMs = timeMs
+        }
+        val fps = reportedFps ?: derivedFps
         val ping = (roundTripTimeMs ?: jitterMs)
             ?.takeIf { it.isFinite() && it >= 0.0 }
             ?.roundToInt()
+        val jitter = jitterMs?.takeIf { it.isFinite() && it >= 0.0 }?.roundToInt()
         return StreamStats(
             fps = fps,
             bitrateKbps = bitrate,
             pingMs = ping,
             videoWidth = frameWidth?.takeIf { it > 0 },
-            videoHeight = frameHeight?.takeIf { it > 0 }
+            videoHeight = frameHeight?.takeIf { it > 0 },
+            framesDecoded = framesDecoded?.takeIf { it >= 0 },
+            framesDropped = framesDropped?.takeIf { it >= 0 },
+            jitterMs = jitter,
+            packetsLost = packetsLost?.takeIf { it >= 0 },
+            codec = codec?.takeIf { it.isNotBlank() }
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Viewer settings (FPS / quality / resolution / bitrate) and player viewport
+// ---------------------------------------------------------------------------
+
+enum class StreamQuality(val preferQuality: Boolean, val title: String) {
+    Speed(false, "Скорость"),
+    Quality(true, "Качество")
+}
+
+enum class StreamResolution(val maxWidth: Int, val maxHeight: Int, val title: String) {
+    Native(0, 0, "Как на ПК"),
+    FullHd(1920, 1080, "1080p"),
+    Hd(1280, 720, "720p"),
+    Sd(854, 480, "480p")
+}
+
+enum class ScreenOrientation(val title: String) {
+    Auto("Авто"),
+    Portrait("Портрет"),
+    Landscape("Ландшафт")
+}
+
+enum class TouchMode(val title: String) {
+    Direct("Касание"),
+    Cursor("Курсор")
+}
+
+data class StreamSettings(
+    val fps: Int = 60,
+    val quality: StreamQuality = StreamQuality.Speed,
+    val resolution: StreamResolution = StreamResolution.Native,
+    val autoBitrate: Boolean = true,
+    val manualBitrateMbps: Int = 8
+) {
+    fun normalized(): StreamSettings = copy(
+        fps = fps.coerceIn(15, 120),
+        manualBitrateMbps = manualBitrateMbps.coerceIn(1, 50)
+    )
+}
+
+data class ViewerSettings(
+    val stream: StreamSettings = StreamSettings(),
+    val orientation: ScreenOrientation = ScreenOrientation.Auto,
+    val touchMode: TouchMode = TouchMode.Direct,
+    val statsVisible: Boolean = false
+) {
+    fun normalized(): ViewerSettings = copy(stream = stream.normalized())
+}
+
+/**
+ * DataChannel `settings` message understood by Host 0.8.1+.
+ * `bitrate_kbps = 0` means automatic/adaptive bitrate; max_width/height = 0
+ * means native desktop resolution. Host clamps and echoes real values via
+ * `stream_state`.
+ */
+fun streamSettingsJson(settings: StreamSettings): String {
+    val normalized = settings.normalized()
+    return buildJsonObject {
+        put("type", "settings")
+        put("fps", normalized.fps)
+        put("bitrate_kbps", if (normalized.autoBitrate) 0 else normalized.manualBitrateMbps * 1000)
+        put("max_width", normalized.resolution.maxWidth)
+        put("max_height", normalized.resolution.maxHeight)
+        put("prefer_quality", normalized.quality.preferQuality)
+    }.toString()
+}
+
+/** Viewport transform of the video inside the available view, in view pixels. */
+data class ViewportTransform(
+    val scale: Float = 1f,
+    val offsetX: Float = 0f,
+    val offsetY: Float = 0f
+) {
+    val isZoomed: Boolean get() = scale > 1.02f
+}
+
+fun clampViewport(
+    viewport: ViewportTransform,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?
+): ViewportTransform {
+    val scale = viewport.scale.coerceIn(1f, 3f)
+    if (scale <= 1.001f) return ViewportTransform(1f, 0f, 0f)
+    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (rect.width <= 0f || rect.height <= 0f) return ViewportTransform(scale, 0f, 0f)
+    val maxX = ((rect.width * scale - viewWidth) / 2f).coerceAtLeast(0f)
+    val maxY = ((rect.height * scale - viewHeight) / 2f).coerceAtLeast(0f)
+    return ViewportTransform(
+        scale = scale,
+        offsetX = viewport.offsetX.coerceIn(-maxX, maxX),
+        offsetY = viewport.offsetY.coerceIn(-maxY, maxY)
+    )
+}
+
+/** Zooms around a focal point in view coordinates, keeping it under the fingers. */
+fun zoomViewport(
+    viewport: ViewportTransform,
+    factor: Float,
+    focusX: Float,
+    focusY: Float,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?
+): ViewportTransform {
+    if (!factor.isFinite() || factor <= 0f) return viewport
+    val newScale = (viewport.scale * factor).coerceIn(1f, 3f)
+    val ratio = newScale / viewport.scale.coerceAtLeast(0.001f)
+    val cx = viewWidth / 2f
+    val cy = viewHeight / 2f
+    val newOffsetX = (focusX - cx) - (focusX - cx - viewport.offsetX) * ratio
+    val newOffsetY = (focusY - cy) - (focusY - cy - viewport.offsetY) * ratio
+    return clampViewport(
+        ViewportTransform(newScale, newOffsetX, newOffsetY),
+        viewWidth, viewHeight, videoWidth, videoHeight
+    )
+}
+
+fun panViewport(
+    viewport: ViewportTransform,
+    dx: Float,
+    dy: Float,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?
+): ViewportTransform {
+    if (!viewport.isZoomed) return ViewportTransform(1f, 0f, 0f)
+    return clampViewport(
+        viewport.copy(offsetX = viewport.offsetX + dx, offsetY = viewport.offsetY + dy),
+        viewWidth, viewHeight, videoWidth, videoHeight
+    )
+}
+
+/** Maps a touch in view coordinates to 0..1 desktop coordinates through the viewport. */
+fun mapTouchToNormalizedWithViewport(
+    touchX: Float,
+    touchY: Float,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    viewport: ViewportTransform
+): NormalizedPoint? {
+    if (viewWidth <= 0f || viewHeight <= 0f) return null
+    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (rect.width <= 0f || rect.height <= 0f) return null
+    val scale = viewport.scale.coerceIn(1f, 3f)
+    val renderedWidth = rect.width * scale
+    val renderedHeight = rect.height * scale
+    val nx = (touchX - viewWidth / 2f - viewport.offsetX) / renderedWidth + 0.5f
+    val ny = (touchY - viewHeight / 2f - viewport.offsetY) / renderedHeight + 0.5f
+    if (!nx.isFinite() || !ny.isFinite()) return null
+    if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return null
+    return NormalizedPoint(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
+}
+
+fun mapNormalizedToViewWithViewport(
+    point: NormalizedPoint,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    viewport: ViewportTransform
+): ViewPoint? {
+    if (viewWidth <= 0f || viewHeight <= 0f) return null
+    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (rect.width <= 0f || rect.height <= 0f) return null
+    val scale = viewport.scale.coerceIn(1f, 3f)
+    val x = (point.x.coerceIn(0f, 1f) - 0.5f) * rect.width * scale +
+        viewWidth / 2f + viewport.offsetX
+    val y = (point.y.coerceIn(0f, 1f) - 0.5f) * rect.height * scale +
+        viewHeight / 2f + viewport.offsetY
+    return ViewPoint(x, y)
+}
+
+/**
+ * Converts a drag in view pixels (cursor mode) into normalized desktop motion.
+ * Relative sensitivity follows the zoomed video size, so zooming in gives
+ * finer cursor control instead of moving faster.
+ */
+fun cursorDeltaToNormalized(
+    dx: Float,
+    dy: Float,
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    viewport: ViewportTransform
+): NormalizedPoint? {
+    if (viewWidth <= 0f || viewHeight <= 0f) return null
+    val rect = aspectFitRect(viewWidth, viewHeight, videoWidth, videoHeight)
+    if (rect.width <= 0f || rect.height <= 0f) return null
+    val scale = viewport.scale.coerceIn(1f, 3f)
+    if (!dx.isFinite() || !dy.isFinite()) return null
+    return NormalizedPoint(dx / (rect.width * scale), dy / (rect.height * scale))
 }
 
 // ---------------------------------------------------------------------------

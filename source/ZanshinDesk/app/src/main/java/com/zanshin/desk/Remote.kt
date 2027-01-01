@@ -21,7 +21,16 @@ sealed interface ConnectionState {
         val bitrateKbps: Int? = null,
         val videoWidth: Int? = null,
         val videoHeight: Int? = null,
-        val paused: Boolean = false
+        val paused: Boolean = false,
+        val framesDecoded: Long? = null,
+        val framesDropped: Long? = null,
+        val jitterMs: Int? = null,
+        val packetsLost: Long? = null,
+        val codec: String? = null,
+        val targetFps: Int? = null,
+        val targetBitrateKbps: Int? = null,
+        val encoder: String? = null,
+        val hardware: Boolean? = null
     ) : ConnectionState
 
     /** Сессия была создана, но связь прервалась — идёт автоматическое переподключение. */
@@ -47,6 +56,13 @@ interface RemoteConnection {
      * колесо). Возвращает false, если канал ещё не открыт.
      */
     fun sendControl(json: String): Boolean = false
+
+    /**
+     * Stores the viewer's stream settings and sends them as a `settings`
+     * DataChannel message now (if open) and again when the channel/connection
+     * becomes ready.
+     */
+    fun setStreamSettings(json: String) {}
 }
 
 /**

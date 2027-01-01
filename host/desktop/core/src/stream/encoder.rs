@@ -84,6 +84,18 @@ pub fn recommended_bitrate(width: u32, height: u32, fps: u32) -> u32 {
     raw.clamp(1_500_000, 40_000_000) as u32
 }
 
+/// Automatic bitrate target for a resolution/FPS pair. The quality preference
+/// allows a higher cap (and longer keyframe interval) while the latency
+/// preference keeps headroom deliberately conservative.
+pub fn auto_bitrate_bps(width: u32, height: u32, fps: u32, prefer_quality: bool) -> u32 {
+    let base = recommended_bitrate(width, height, fps);
+    if prefer_quality {
+        ((base as u64 * 135 / 100).min(40_000_000)) as u32
+    } else {
+        base
+    }
+}
+
 struct MftCandidate {
     activate: IMFActivate,
     name: String,
@@ -189,6 +201,20 @@ pub fn new_h264_encoder(
     bitrate: u32,
     use_hardware: bool,
 ) -> EncoderResult<H264Encoder> {
+    new_h264_encoder_for(width, height, fps, bitrate, use_hardware, false)
+}
+
+/// Creates an encoder with an explicit latency/quality preference. Quality
+/// mode uses a longer keyframe interval; latency mode requests more frequent
+/// IDRs so a viewer can recover quickly after loss.
+pub fn new_h264_encoder_for(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    use_hardware: bool,
+    prefer_quality: bool,
+) -> EncoderResult<H264Encoder> {
     if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
         return Err("H.264 encoder requires even dimensions of at least 16x16".into());
     }
@@ -209,7 +235,14 @@ pub fn new_h264_encoder(
                 "software"
             }
         );
-        match H264Encoder::try_new(candidate, width, height, fps.max(1), bitrate) {
+        match H264Encoder::try_new(
+            candidate,
+            width,
+            height,
+            fps.max(1),
+            bitrate,
+            prefer_quality,
+        ) {
             Ok(encoder) => return Ok(encoder),
             Err(error) => errors.push(format!("{label}: {error}")),
         }
@@ -248,6 +281,7 @@ impl H264Encoder {
         height: u32,
         fps: u32,
         bitrate: u32,
+        prefer_quality: bool,
     ) -> EncoderResult<Self> {
         let transform: IMFTransform = unsafe {
             candidate
@@ -275,7 +309,7 @@ impl H264Encoder {
         }
         // Output type first: hardware encoders derive their accepted input
         // types from the chosen output format.
-        set_encoder_types(&transform, width, height, fps, bitrate)?;
+        set_encoder_types(&transform, width, height, fps, bitrate, prefer_quality)?;
 
         let events: Option<IMFMediaEventGenerator> = if is_async {
             Some(
@@ -797,8 +831,13 @@ fn set_encoder_types(
     height: u32,
     fps: u32,
     bitrate: u32,
+    prefer_quality: bool,
 ) -> EncoderResult<()> {
-    let frame_size = ((height as u64) << 32) | width as u64;
+    // MF_MT_FRAME_SIZE packs the width into the high 32 bits and the height
+    // into the low 32 bits (MFGetAttributeSize / MFSetAttributeSize order).
+    // The reversed packing made the encoder treat 1920x1080 NV12 as 1080x1920,
+    // which garbled every frame on the viewer.
+    let frame_size = ((width as u64) << 32) | height as u64;
     let frame_rate = ((fps as u64) << 32) | 1;
     let aspect = (1u64 << 32) | 1;
 
@@ -815,7 +854,11 @@ fn set_encoder_types(
             if profile {
                 output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
             }
-            let _ = output.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps.saturating_mul(2).max(1));
+            let keyframe_seconds = if prefer_quality { 2 } else { 1 };
+            let _ = output.SetUINT32(
+                &MF_MT_MAX_KEYFRAME_SPACING,
+                fps.saturating_mul(keyframe_seconds).max(1),
+            );
             let _ = output.SetUINT32(&windows::Win32::Media::MediaFoundation::MF_LOW_LATENCY, 1);
             transform.SetOutputType(0, &output, 0)
         }

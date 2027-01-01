@@ -184,11 +184,19 @@ pub fn stream_state_payload(state: StreamState, details: Option<&Value>) -> Valu
 }
 
 /// Details attached to `stream_state` from pipeline information.
-pub fn stream_details(width: u32, height: u32, fps: u32, encoder: &str, hardware: bool) -> Value {
+pub fn stream_details(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    encoder: &str,
+    hardware: bool,
+) -> Value {
     json!({
         "width": width,
         "height": height,
         "fps": fps,
+        "bitrate_kbps": bitrate_kbps,
         "encoder": encoder,
         "hardware": hardware,
     })
@@ -285,11 +293,12 @@ mod tests {
 
         let payload = stream_state_payload(
             StreamState::Streaming,
-            Some(&stream_details(1920, 1080, 30, "NVIDIA", true)),
+            Some(&stream_details(1920, 1080, 30, 6000, "NVIDIA", true)),
         );
         assert_eq!(payload["type"], "stream_state");
         assert_eq!(payload["state"], "streaming");
         assert_eq!(payload["width"], 1920);
+        assert_eq!(payload["bitrate_kbps"], 6000);
         assert_eq!(payload["hardware"], true);
     }
 

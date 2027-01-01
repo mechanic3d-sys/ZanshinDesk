@@ -38,6 +38,10 @@ pub struct DesktopCapture {
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
     info: CaptureInfo,
+    /// The staging texture contains a valid desktop image that can be remapped
+    /// without waiting for another desktop update (used for the initial frame
+    /// and after encoder reconfiguration on a static desktop).
+    has_frame: bool,
 }
 
 impl DesktopCapture {
@@ -96,10 +100,24 @@ impl DesktopCapture {
 
         // DXGI requires the first frame to be acquired and released before the
         // desktop image is fully initialised, otherwise some drivers keep
-        // returning the same initial frame. Best effort only.
+        // returning the same initial frame. Copy it into staging so the
+        // pipeline already has a valid picture even if the desktop stays
+        // completely static (including right after resume or an encoder
+        // reconfiguration).
+        let mut has_frame = false;
         let mut warmup: Option<IDXGIResource> = None;
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         if unsafe { duplication.AcquireNextFrame(0, &mut frame_info, &mut warmup) }.is_ok() {
+            if let Some(resource) = warmup.as_ref() {
+                if let Ok(texture) = resource.cast::<ID3D11Texture2D>() {
+                    let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { texture.GetDesc(&mut texture_desc) };
+                    if texture_desc.Width == width && texture_desc.Height == height {
+                        unsafe { context.CopyResource(&staging, &texture) };
+                        has_frame = true;
+                    }
+                }
+            }
             let _ = unsafe { duplication.ReleaseFrame() };
         }
 
@@ -114,6 +132,7 @@ impl DesktopCapture {
                 rotation_identity,
                 adapter_name,
             },
+            has_frame,
         })
     }
 
@@ -149,6 +168,7 @@ impl DesktopCapture {
             }
             Err(error) => return Err(format!("AcquireNextFrame: {error}")),
         }
+        let mut copied = false;
         let result = (|| -> Result<(), String> {
             let resource =
                 resource.ok_or_else(|| "AcquireNextFrame вернул пустой кадр".to_string())?;
@@ -168,6 +188,7 @@ impl DesktopCapture {
             unsafe {
                 self.context.CopyResource(&self.staging, &texture);
             }
+            copied = true;
             let _ = unsafe { self.duplication.ReleaseFrame() };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -192,7 +213,41 @@ impl DesktopCapture {
             // Make sure the frame is released even on the error path.
             let _ = unsafe { self.duplication.ReleaseFrame() };
         }
+        if copied {
+            self.has_frame = true;
+        }
         result.map(|_| true)
+    }
+
+    /// Invokes `consume` with the most recent desktop image held in staging,
+    /// without waiting for a new desktop update. Returns `false` when no frame
+    /// has been captured yet.
+    pub fn latest_frame<F>(&self, consume: F) -> bool
+    where
+        F: FnOnce(&[u8], usize, usize, usize),
+    {
+        if !self.has_frame {
+            return false;
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let pitch = mapped.RowPitch as usize;
+        let width = self.info.width as usize;
+        let height = self.info.height as usize;
+        if !mapped.pData.is_null() && pitch >= width * 4 {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * height) };
+            consume(bytes, pitch, width, height);
+        }
+        unsafe { self.context.Unmap(&self.staging, 0) };
+        true
     }
 
     /// Rebuilds the capture session after a mode change or access loss.
@@ -203,6 +258,7 @@ impl DesktopCapture {
         self.duplication = fresh.duplication;
         self.staging = fresh.staging;
         self.info = fresh.info;
+        self.has_frame = fresh.has_frame;
         Ok(())
     }
 }

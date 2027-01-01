@@ -1,0 +1,55 @@
+package com.zanshin.desk
+
+import android.content.Context
+
+/** Persists viewer-side stream/player preferences on the device. */
+class ViewerSettingsStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences("zanshin_viewer_settings", Context.MODE_PRIVATE)
+
+    fun load(): ViewerSettings {
+        val defaults = ViewerSettings()
+        val defaultStream = defaults.stream
+        val stream = StreamSettings(
+            fps = prefs.getInt("fps", defaultStream.fps),
+            quality = enumOrDefault(
+                prefs.getString("quality", null),
+                defaultStream.quality
+            ),
+            resolution = enumOrDefault(
+                prefs.getString("resolution", null),
+                defaultStream.resolution
+            ),
+            autoBitrate = prefs.getBoolean("auto_bitrate", defaultStream.autoBitrate),
+            manualBitrateMbps = prefs.getInt("manual_bitrate_mbps", defaultStream.manualBitrateMbps)
+        )
+        return ViewerSettings(
+            stream = stream,
+            orientation = enumOrDefault(
+                prefs.getString("orientation", null),
+                defaults.orientation
+            ),
+            touchMode = enumOrDefault(
+                prefs.getString("touch_mode", null),
+                defaults.touchMode
+            ),
+            statsVisible = prefs.getBoolean("stats_visible", defaults.statsVisible)
+        ).normalized()
+    }
+
+    fun save(settings: ViewerSettings) {
+        prefs.edit()
+            .putInt("fps", settings.stream.fps)
+            .putString("quality", settings.stream.quality.name)
+            .putString("resolution", settings.stream.resolution.name)
+            .putBoolean("auto_bitrate", settings.stream.autoBitrate)
+            .putInt("manual_bitrate_mbps", settings.stream.manualBitrateMbps)
+            .putString("orientation", settings.orientation.name)
+            .putString("touch_mode", settings.touchMode.name)
+            .putBoolean("stats_visible", settings.statsVisible)
+            .apply()
+    }
+
+    private inline fun <reified T : Enum<T>> enumOrDefault(name: String?, default: T): T =
+        if (name == null) default else enumValues<T>().firstOrNull { it.name == name } ?: default
+}

@@ -133,6 +133,7 @@ private fun App(vm: MainViewModel) {
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val controlReady by vm.controlReady.collectAsStateWithLifecycle()
+    val viewerSettings by vm.viewerSettings.collectAsStateWithLifecycle()
     val pairing by vm.pairing.collectAsStateWithLifecycle()
     val deleteTarget by vm.deleteTarget.collectAsStateWithLifecycle()
     val authNotice by vm.authNotice.collectAsStateWithLifecycle()
@@ -162,6 +163,8 @@ private fun App(vm: MainViewModel) {
                 ConnectionScreen(
                     session = current,
                     controlReady = controlReady,
+                    viewerSettings = viewerSettings,
+                    onViewerSettingsChange = vm::updateViewerSettings,
                     onClose = vm::disconnect,
                     onAttachRenderer = vm::attachRenderer,
                     onDetachRenderer = vm::detachRenderer,

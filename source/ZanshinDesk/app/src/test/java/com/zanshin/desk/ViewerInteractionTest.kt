@@ -1,0 +1,347 @@
+package com.zanshin.desk
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ViewerInteractionTest {
+
+    private fun engine(palmSizePx: Float = Float.MAX_VALUE) = RemoteGestureEngine(
+        GestureConfig(
+            tapSlopPx = 10f,
+            longPressMs = 450L,
+            palmSizePx = palmSizePx,
+            pinchSlopPx = 12f,
+            wheelStepPx = 48f,
+            cursorGain = 1f
+        )
+    )
+
+    private fun pointer(id: Int, x: Float, y: Float, size: Float = 0f) =
+        GesturePointer(id, x, y, size)
+
+    private fun RemoteGestureEngine.move(
+        pointers: List<GesturePointer>,
+        timeMs: Long,
+        control: Boolean = true,
+        mode: TouchMode = TouchMode.Direct,
+        zoomed: Boolean = false
+    ) = update(pointers, timeMs, control, mode, zoomed)
+
+    @Test
+    fun streamSettingsJsonMatchesHostProtocol() {
+        val auto = StreamSettings(
+            fps = 60,
+            quality = StreamQuality.Quality,
+            resolution = StreamResolution.Hd,
+            autoBitrate = true,
+            manualBitrateMbps = 12
+        )
+        val autoObj = Json.parseToJsonElement(streamSettingsJson(auto)).jsonObject
+        assertEquals("settings", autoObj["type"]?.jsonPrimitive?.content)
+        assertEquals(60, autoObj["fps"]?.jsonPrimitive?.int)
+        assertEquals(0, autoObj["bitrate_kbps"]?.jsonPrimitive?.int)
+        assertEquals(1280, autoObj["max_width"]?.jsonPrimitive?.int)
+        assertEquals(720, autoObj["max_height"]?.jsonPrimitive?.int)
+        assertEquals(true, autoObj["prefer_quality"]?.jsonPrimitive?.boolean)
+
+        val manual = auto.copy(
+            fps = 30,
+            quality = StreamQuality.Speed,
+            resolution = StreamResolution.Native,
+            autoBitrate = false,
+            manualBitrateMbps = 17
+        )
+        val manualObj = Json.parseToJsonElement(streamSettingsJson(manual)).jsonObject
+        assertEquals(30, manualObj["fps"]?.jsonPrimitive?.int)
+        assertEquals(17_000, manualObj["bitrate_kbps"]?.jsonPrimitive?.int)
+        assertEquals(0, manualObj["max_width"]?.jsonPrimitive?.int)
+        assertEquals(0, manualObj["max_height"]?.jsonPrimitive?.int)
+        assertFalse(manualObj["prefer_quality"]?.jsonPrimitive?.boolean ?: true)
+
+        // Out-of-range values are clamped before sending.
+        val clamped = StreamSettings(
+            fps = 500,
+            manualBitrateMbps = 999,
+            autoBitrate = false
+        ).normalized()
+        assertEquals(120, clamped.fps)
+        assertEquals(50, clamped.manualBitrateMbps)
+    }
+
+    @Test
+    fun parsesHardwareAndTargetBitrateInStreamState() {
+        val message = parseSignalMessage(
+            """{"type":"stream_state","state":"streaming","width":1920,"height":1080,"fps":60,"bitrate_kbps":9000,"encoder":"NVENC H.264","hardware":true}"""
+        ) as SignalMessage.StreamState
+        assertEquals(60, message.fps)
+        assertEquals(9000, message.bitrateKbps)
+        assertEquals("NVENC H.264", message.encoder)
+        assertEquals(true, message.hardware)
+    }
+
+    @Test
+    fun statsTrackerUsesFramesDecodedWhenReportedFpsIsMissing() {
+        val tracker = StreamStatsTracker()
+        val first = tracker.onSample(
+            bytesReceived = 10_000,
+            framesPerSecond = null,
+            roundTripTimeMs = null,
+            jitterMs = 7.4,
+            timeMs = 1_000,
+            frameWidth = 1920,
+            frameHeight = 1080,
+            framesDecoded = 1_000,
+            framesDropped = 2,
+            packetsLost = 3,
+            codec = "H264"
+        )
+        assertNull(first.fps)
+        assertEquals(7, first.jitterMs)
+        assertEquals(1_000L, first.framesDecoded)
+        assertEquals(2L, first.framesDropped)
+        assertEquals(3L, first.packetsLost)
+        assertEquals("H264", first.codec)
+
+        val second = tracker.onSample(
+            bytesReceived = 110_000,
+            framesPerSecond = null,
+            roundTripTimeMs = 31.0,
+            jitterMs = null,
+            timeMs = 2_000,
+            framesDecoded = 1_059,
+            framesDropped = 4
+        )
+        assertEquals(59, second.fps)
+        assertEquals(800, second.bitrateKbps)
+        assertEquals(31, second.pingMs)
+        assertEquals(4L, second.framesDropped)
+    }
+
+    @Test
+    fun viewportZoomsAroundFocusPansAndClamps() {
+        // Base 16:9 video in a 1000x1000 view: fitted rect 1000x562.5.
+        val zoomed = zoomViewport(
+            ViewportTransform(),
+            factor = 2f,
+            focusX = 250f,
+            focusY = 500f,
+            viewWidth = 1000f,
+            viewHeight = 1000f,
+            videoWidth = 1920,
+            videoHeight = 1080
+        )
+        assertEquals(2f, zoomed.scale, 0.001f)
+        // Focus point should still map to the same normalized position before/after.
+        val before = mapTouchToNormalizedWithViewport(250f, 500f, 1000f, 1000f, 1920, 1080, ViewportTransform())
+        val after = mapTouchToNormalizedWithViewport(250f, 500f, 1000f, 1000f, 1920, 1080, zoomed)
+        assertNotNull(before)
+        assertNotNull(after)
+        assertEquals(before!!.x, after!!.x, 0.002f)
+        assertEquals(before.y, after.y, 0.002f)
+
+        val panned = panViewport(zoomed, 5000f, 5000f, 1000f, 1000f, 1920, 1080)
+        // Vertical max offset: (562.5*2 - 1000)/2 = 62.5; horizontal max = 500.
+        assertEquals(500f, panned.offsetX, 0.01f)
+        assertEquals(62.5f, panned.offsetY, 0.01f)
+
+        // Touch outside the fitted video is rejected at 1x (letterbox bars).
+        assertNull(mapTouchToNormalizedWithViewport(500f, 10f, 1000f, 1000f, 1920, 1080, ViewportTransform()))
+        // When zoomed the video fills the touched area (no black letterbox gap).
+        assertNotNull(mapTouchToNormalizedWithViewport(500f, 10f, 1000f, 1000f, 1920, 1080, zoomed))
+        // 1x viewport always clamps offsets to zero.
+        val scaledDown = clampViewport(ViewportTransform(1f, 200f, 100f), 1000f, 1000f, 1920, 1080)
+        assertEquals(ViewportTransform(1f, 0f, 0f), scaledDown)
+
+        val delta = cursorDeltaToNormalized(100f, 50f, 1000f, 1000f, 1920, 1080, zoomed)!!
+        assertEquals(100f / 2000f, delta.x, 0.0001f)
+        assertEquals(50f / 1125f, delta.y, 0.0001f)
+    }
+
+    @Test
+    fun directTapClicksAndDragDoesNot() {
+        val machine = engine()
+        assertEquals(emptyList<GestureEffect>(), machine.move(listOf(pointer(1, 100f, 100f)), 0))
+        assertEquals(emptyList<GestureEffect>(), machine.move(listOf(pointer(1, 104f, 103f)), 50))
+        val up = machine.move(emptyList(), 120)
+        assertEquals(listOf<GestureEffect>(GestureEffect.Tap(100f, 100f, "left")), up)
+
+        machine.move(listOf(pointer(1, 100f, 100f)), 0)
+        machine.move(listOf(pointer(1, 140f, 100f)), 30)
+        val dragUp = machine.move(emptyList(), 80)
+        assertTrue("drag must not produce a click", dragUp.isEmpty())
+    }
+
+    @Test
+    fun cursorModeMovesRelativelyAndClicksAtCursor() {
+        val machine = engine()
+        machine.move(listOf(pointer(1, 100f, 100f)), 0, mode = TouchMode.Cursor)
+        val move = machine.move(listOf(pointer(1, 130f, 115f)), 30, mode = TouchMode.Cursor)
+        assertEquals(listOf<GestureEffect>(GestureEffect.CursorMove(30f, 15f)), move)
+        assertTrue(machine.move(emptyList(), 80, mode = TouchMode.Cursor).isEmpty())
+
+        machine.move(listOf(pointer(2, 300f, 300f)), 100, mode = TouchMode.Cursor)
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.ClickAtCursor("left")),
+            machine.move(emptyList(), 150, mode = TouchMode.Cursor)
+        )
+    }
+
+    @Test
+    fun longPressSendsOneRightClickAndSuppressesTap() {
+        val machine = engine()
+        machine.move(listOf(pointer(1, 200f, 220f)), 0)
+        assertTrue(machine.onLongPress(300).isEmpty())
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.Tap(200f, 220f, "right")),
+            machine.onLongPress(450)
+        )
+        assertTrue(machine.onLongPress(500).isEmpty())
+        assertTrue(machine.move(emptyList(), 550).isEmpty())
+
+        machine.move(listOf(pointer(2, 200f, 220f)), 1000, mode = TouchMode.Cursor)
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.ClickAtCursor("right")),
+            machine.onLongPress(1460)
+        )
+        assertTrue(machine.move(emptyList(), 1500, mode = TouchMode.Cursor).isEmpty())
+    }
+
+    @Test
+    fun secondFingerCancelsPendingTapAndNeverClicks() {
+        val machine = engine()
+        machine.move(listOf(pointer(1, 100f, 100f)), 0)
+        machine.move(listOf(pointer(1, 102f, 101f), pointer(2, 400f, 400f)), 30)
+        assertTrue(machine.move(listOf(pointer(1, 103f, 102f), pointer(2, 401f, 401f)), 60).isEmpty())
+        // Lift one finger, move it, lift the last: still no click.
+        assertTrue(machine.move(listOf(pointer(2, 401f, 401f)), 90).isEmpty())
+        assertTrue(machine.move(listOf(pointer(2, 420f, 430f)), 120).isEmpty())
+        assertTrue(machine.move(emptyList(), 160).isEmpty())
+    }
+
+    @Test
+    fun twoFingerDragAtOneXScrollsWheel() {
+        val machine = engine()
+        machine.move(
+            listOf(pointer(1, 100f, 500f), pointer(2, 300f, 500f)),
+            0
+        )
+        // Move both fingers down by 30 px: no notch yet, no click.
+        assertTrue(
+            machine.move(
+                listOf(pointer(1, 100f, 530f), pointer(2, 300f, 530f)),
+                20
+            ).isEmpty()
+        )
+        val scroll = machine.move(
+            listOf(pointer(1, 100f, 580f), pointer(2, 300f, 580f)),
+            40
+        )
+        assertTrue(scroll.isNotEmpty())
+        assertTrue(scroll.all { it is GestureEffect.Wheel })
+        assertEquals(1, (scroll.last() as GestureEffect.Wheel).notches)
+        assertTrue(machine.move(listOf(pointer(1, 100f, 580f)), 60).isEmpty())
+        assertTrue(machine.move(emptyList(), 80).isEmpty())
+    }
+
+    @Test
+    fun pinchZoomsAndPansWithoutWheel() {
+        val machine = engine()
+        machine.move(
+            listOf(pointer(1, 400f, 500f), pointer(2, 600f, 500f)),
+            0
+        )
+        val effects = machine.move(
+            listOf(pointer(1, 350f, 520f), pointer(2, 650f, 520f)),
+            30
+        )
+        assertTrue(effects.any { it is GestureEffect.Zoom })
+        assertTrue(effects.any { it is GestureEffect.Pan })
+        assertTrue(effects.none { it is GestureEffect.Wheel })
+        val zoom = effects.filterIsInstance<GestureEffect.Zoom>().first()
+        assertTrue(zoom.factor > 1f)
+        val allPan = effects.filterIsInstance<GestureEffect.Pan>().sumOf { it.dy.toDouble() }
+        assertEquals(20.0, allPan, 0.01)
+        // Releasing the pinch must not click.
+        assertTrue(machine.move(emptyList(), 100).isEmpty())
+    }
+
+    @Test
+    fun zoomedTwoFingerDragPansViewport() {
+        val machine = engine()
+        machine.move(
+            listOf(pointer(1, 100f, 500f), pointer(2, 300f, 500f)),
+            0,
+            zoomed = true
+        )
+        val effects = machine.move(
+            listOf(pointer(1, 120f, 540f), pointer(2, 320f, 540f)),
+            30,
+            zoomed = true
+        )
+        assertEquals(listOf<GestureEffect>(GestureEffect.Pan(20f, 40f)), effects)
+    }
+
+    @Test
+    fun threeFingerTapIsMiddleClickButMovementCancelsIt() {
+        val machine = engine()
+        machine.move(
+            listOf(pointer(1, 100f, 100f), pointer(2, 200f, 100f), pointer(3, 150f, 200f)),
+            0
+        )
+        // Stick one finger up first, then the rest.
+        assertTrue(machine.move(listOf(pointer(2, 200f, 100f), pointer(3, 150f, 200f)), 40).isEmpty())
+        assertTrue(machine.move(listOf(pointer(3, 150f, 200f)), 60).isEmpty())
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.ClickAtCursor("middle")),
+            machine.move(emptyList(), 80)
+        )
+
+        machine.move(
+            listOf(pointer(1, 100f, 100f), pointer(2, 200f, 100f), pointer(3, 150f, 200f)),
+            0
+        )
+        val moved = machine.move(
+            listOf(pointer(1, 100f, 180f), pointer(2, 200f, 180f), pointer(3, 150f, 280f)),
+            20
+        )
+        assertTrue(moved.isNotEmpty())
+        assertTrue(machine.move(emptyList(), 50).isEmpty())
+    }
+
+    @Test
+    fun palmSizedTouchIsIgnoredWithoutBlockingFinger() {
+        val machine = engine(palmSizePx = 40f)
+        // Palm lands first: ignored.
+        assertTrue(machine.move(listOf(pointer(1, 300f, 300f, size = 80f)), 0).isEmpty())
+        // Finger taps elsewhere while palm is still resting.
+        assertTrue(machine.move(listOf(pointer(1, 300f, 300f, 80f), pointer(2, 100f, 100f, 10f)), 20).isEmpty())
+        assertEquals(
+            listOf<GestureEffect>(GestureEffect.Tap(100f, 100f, "left")),
+            machine.move(listOf(pointer(1, 300f, 300f, 80f)), 80)
+        )
+        // Lifting the palm emits nothing.
+        assertTrue(machine.move(emptyList(), 100).isEmpty())
+    }
+
+    @Test
+    fun noControlStillAllowsZoomedViewportPanButNoClick() {
+        val machine = engine()
+        machine.move(listOf(pointer(1, 100f, 100f)), 0, control = false, zoomed = true)
+        val pan = machine.move(listOf(pointer(1, 130f, 140f)), 30, control = false, zoomed = true)
+        assertEquals(listOf<GestureEffect>(GestureEffect.Pan(30f, 40f)), pan)
+        assertTrue(machine.move(emptyList(), 60, control = false, zoomed = true).isEmpty())
+
+        machine.move(listOf(pointer(2, 100f, 100f)), 100, control = false, zoomed = false)
+        assertTrue(machine.move(listOf(pointer(2, 105f, 105f)), 110, control = false).isEmpty())
+        assertTrue(machine.move(emptyList(), 140, control = false).isEmpty())
+    }
+}

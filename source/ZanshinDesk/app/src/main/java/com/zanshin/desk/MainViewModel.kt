@@ -50,6 +50,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _controlReady.value = open
     }
 
+    private val viewerSettingsStore = ViewerSettingsStore(application)
+    private val _viewerSettings = MutableStateFlow(viewerSettingsStore.load())
+    /** Viewer stream settings, orientation, touch mode and stats overlay state. */
+    val viewerSettings: StateFlow<ViewerSettings> = _viewerSettings.asStateFlow()
+
     private val repository = ComputerRepository(HttpDeviceApi(backend))
     val computers: StateFlow<ComputersState> = repository.state
     val authState: StateFlow<AuthState> = auth.state
@@ -109,6 +114,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastHandledRedirect: String? = null
 
     init {
+        // Keep the remote aware of saved preferences even before the first
+        // connection; it will send them when the DataChannel opens.
+        remote.setStreamSettings(streamSettingsJson(_viewerSettings.value.stream))
         loadProviders()
         viewModelScope.launch {
             auth.state.map { it.user?.id }.distinctUntilChanged().collectLatest { id ->
@@ -707,6 +715,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Отправляет JSON-команду управления по WebRTC DataChannel `control`. */
     fun sendControl(json: String): Boolean = remote.sendControl(json)
+
+    /**
+     * Обновляет настройки просмотра, сохраняет их и сразу отправляет Host
+     * `settings`-сообщение (FPS/качество/разрешение/битрейт применяются на лету).
+     */
+    fun updateViewerSettings(settings: ViewerSettings) {
+        val normalized = settings.normalized()
+        val previous = _viewerSettings.value
+        _viewerSettings.value = normalized
+        viewerSettingsStore.save(normalized)
+        if (previous.stream != normalized.stream) {
+            remote.setStreamSettings(streamSettingsJson(normalized.stream))
+        }
+    }
 
     fun signIn() {
         if (authBusy()) return

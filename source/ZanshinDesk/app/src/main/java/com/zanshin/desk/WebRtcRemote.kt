@@ -113,6 +113,10 @@ class WebRtcRemoteConnection(
     @Volatile
     private var controlChannel: DataChannel? = null
 
+    /** Viewer stream settings JSON, re-sent on every new channel/connection. */
+    @Volatile
+    private var streamSettingsJson: String? = null
+
     // --- видеовыход для UI (SurfaceViewRenderer) ---
 
     override fun attachRenderer(renderer: VideoSink) {
@@ -145,6 +149,16 @@ class WebRtcRemoteConnection(
     }
 
     // --- хук управления для Stage 2 ---
+
+    override fun setStreamSettings(json: String) {
+        streamSettingsJson = json
+        sendStreamSettings()
+    }
+
+    private fun sendStreamSettings() {
+        val json = streamSettingsJson ?: return
+        sendControl(json)
+    }
 
     override fun sendControl(json: String): Boolean {
         val channel = controlChannel ?: return false
@@ -271,6 +285,10 @@ class WebRtcRemoteConnection(
         var disconnectJob: Job? = null
         var pausedByHost = false
         var latestStats = StreamStats()
+        var targetFps: Int? = null
+        var targetBitrateKbps: Int? = null
+        var encoderName: String? = null
+        var encoderHardware: Boolean? = null
         var remoteDescriptionSet = false
         val remoteCandidateLock = Any()
         val pendingRemoteCandidates = mutableListOf<IceCandidatePayload>()
@@ -288,9 +306,25 @@ class WebRtcRemoteConnection(
                     bitrateKbps = latestStats.bitrateKbps,
                     videoWidth = latestStats.videoWidth,
                     videoHeight = latestStats.videoHeight,
-                    paused = pausedByHost
+                    paused = pausedByHost,
+                    framesDecoded = latestStats.framesDecoded,
+                    framesDropped = latestStats.framesDropped,
+                    jitterMs = latestStats.jitterMs,
+                    packetsLost = latestStats.packetsLost,
+                    codec = latestStats.codec,
+                    targetFps = targetFps,
+                    targetBitrateKbps = targetBitrateKbps,
+                    encoder = encoderName,
+                    hardware = encoderHardware
                 )
             )
+        }
+
+        fun applyStreamDetails(message: SignalMessage.StreamState) {
+            message.fps?.let { targetFps = it }
+            message.bitrateKbps?.let { targetBitrateKbps = it }
+            message.encoder?.takeIf { it.isNotBlank() }?.let { encoderName = it }
+            message.hardware?.let { encoderHardware = it }
         }
 
         fun addRemoteCandidate(pc: PeerConnection, candidate: IceCandidatePayload) {
@@ -407,6 +441,7 @@ class WebRtcRemoteConnection(
 
                     override fun onStateChange() {
                         val open = runCatching { dc.state() == DataChannel.State.OPEN }.getOrDefault(false)
+                        if (open) sendStreamSettings()
                         if (!finished.get()) runCatching { onControlChannelState(open) }
                     }
 
@@ -524,19 +559,26 @@ class WebRtcRemoteConnection(
                 is SignalMessage.StreamState -> when (message.state) {
                     "starting" -> {
                         pausedByHost = false
+                        applyStreamDetails(message)
+                        if (reachedConnected) emitConnected()
+                        sendStreamSettings()
                         null
                     }
 
                     "streaming" -> {
-                        val wasPaused = pausedByHost
                         pausedByHost = false
+                        applyStreamDetails(message)
                         reachedConnected = true
-                        if (wasPaused) emitConnected()
+                        emitConnected()
+                        // Host is definitely connected now: settings sent when the
+                        // DataChannel opened may have raced ahead of peer CONNECTED.
+                        sendStreamSettings()
                         null
                     }
 
                     "paused" -> {
                         pausedByHost = true
+                        applyStreamDetails(message)
                         if (reachedConnected) emitConnected()
                         null
                     }
@@ -649,6 +691,7 @@ class WebRtcRemoteConnection(
                             disconnectJob = null
                             reachedConnected = true
                             emitConnected()
+                            sendStreamSettings()
                             null
                         }
 
@@ -693,7 +736,11 @@ class WebRtcRemoteConnection(
                                         jitterMs = sample.jitterMs,
                                         timeMs = SystemClock.elapsedRealtime(),
                                         frameWidth = sample.frameWidth,
-                                        frameHeight = sample.frameHeight
+                                        frameHeight = sample.frameHeight,
+                                        framesDecoded = sample.framesDecoded,
+                                        framesDropped = sample.framesDropped,
+                                        packetsLost = sample.packetsLost,
+                                        codec = sample.codec
                                     )
                                     events.trySend(AttemptEvent.Stats(stats))
                                 }
@@ -787,7 +834,11 @@ private data class RawStatsSample(
     val jitterMs: Double?,
     val roundTripTimeMs: Double?,
     val frameWidth: Int? = null,
-    val frameHeight: Int? = null
+    val frameHeight: Int? = null,
+    val framesDecoded: Long? = null,
+    val framesDropped: Long? = null,
+    val packetsLost: Long? = null,
+    val codec: String? = null
 )
 
 /** Достаёт из RTCStatsReport агрегаты входящего видео и RTT выбранной пары. */
@@ -798,6 +849,17 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
     var rttMs: Double? = null
     var frameWidth: Int? = null
     var frameHeight: Int? = null
+    var framesDecoded: Long? = null
+    var framesDropped: Long? = null
+    var packetsLost: Long? = null
+    var codec: String? = null
+    val codecsById = HashMap<String, String>()
+    for (stat in report.statsMap.values) {
+        if (stat.type == "codec") {
+            val mime = (stat.members["mimeType"] as? String)?.takeIf { it.isNotBlank() }
+            if (mime != null) codecsById[stat.id] = mime
+        }
+    }
     for (stat in report.statsMap.values) {
         when (stat.type) {
             "inbound-rtp" -> {
@@ -806,9 +868,26 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
                 if (bytes == null) {
                     bytes = (stat.members["bytesReceived"] as? Number)?.toLong()
                     fps = (stat.members["framesPerSecond"] as? Number)?.toDouble()
+                    if (fps == null) {
+                        // Some WebRTC builds omit `framesPerSecond`; derive it
+                        // from framesDecoded delta between two stats samples is
+                        // left to the UI, which shows both values.
+                    }
                     jitterMs = (stat.members["jitter"] as? Number)?.toDouble()?.times(1000.0)
                     frameWidth = (stat.members["frameWidth"] as? Number)?.toInt()
                     frameHeight = (stat.members["frameHeight"] as? Number)?.toInt()
+                    framesDecoded = (stat.members["framesDecoded"] as? Number)?.toLong()
+                    framesDropped = (stat.members["framesDropped"] as? Number)?.toLong()
+                    packetsLost = (stat.members["packetsLost"] as? Number)?.toLong()
+                    val codecId = stat.members["codecId"] as? String
+                    codec = codecId?.let { codecsById[it] }?.substringAfter('/', "")
+                        ?.takeIf { it.isNotBlank() }
+                    if (codec == null) {
+                        // Fallback: report the first known video codec MIME.
+                        codec = codecsById.values.firstOrNull {
+                            it.startsWith("video/", ignoreCase = true)
+                        }?.substringAfter('/', "")
+                    }
                 }
             }
 
@@ -834,7 +913,11 @@ private fun extractRawStats(report: RTCStatsReport): RawStatsSample {
         jitterMs = jitterMs,
         roundTripTimeMs = rttMs,
         frameWidth = frameWidth,
-        frameHeight = frameHeight
+        frameHeight = frameHeight,
+        framesDecoded = framesDecoded,
+        framesDropped = framesDropped,
+        packetsLost = packetsLost,
+        codec = codec
     )
 }
 

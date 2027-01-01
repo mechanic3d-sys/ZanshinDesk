@@ -57,10 +57,11 @@ mod manager {
     use crate::engine::backoff_secs;
 
     use super::control;
-    use super::encoder::recommended_bitrate;
+    use super::encoder::auto_bitrate_bps;
     use super::peer::{ice_servers_from_json, PeerEvent, PeerNetStats, PeerSession};
     use super::pipeline::{
         spawn_pipeline, EncodedPacket, PipelineConfig, PipelineEvent, PipelineHandle,
+        StreamSettings,
     };
     use super::signaling::{
         self, answer_payload, host_signal_frame, ice_payload, offer_sdp, parse_host_signal,
@@ -348,6 +349,7 @@ mod manager {
             let mut disconnected_since: Option<Instant> = None;
             let mut loss_streak: u32 = 0;
             let mut max_bitrate_kbps = 0_u32;
+            let mut viewer_settings = StreamSettings::default();
             ctx.stats = StatsSnapshot::default();
             publish(&status_tx, &ctx, false, false, 0);
 
@@ -361,7 +363,15 @@ mod manager {
                     && pipeline_retry_at.map_or(false, |at| Instant::now() >= at)
                 {
                     pipeline_retry_at = None;
-                    let parts = spawn_pipeline(PipelineConfig::default());
+                    let config = PipelineConfig {
+                        fps: viewer_settings.fps,
+                        prefer_hardware: true,
+                        bitrate: viewer_settings.bitrate_bps,
+                        prefer_quality: viewer_settings.prefer_quality,
+                        max_width: viewer_settings.max_width,
+                        max_height: viewer_settings.max_height,
+                    };
+                    let parts = spawn_pipeline(config);
                     pipeline_handle = Some(parts.handle);
                     pipeline_packets = Some(parts.packets);
                     pipeline_events = Some(parts.events);
@@ -391,7 +401,7 @@ mod manager {
                                     if let Some(sid) = session_id.as_deref() {
                                         let state = if paused { StreamState::Paused } else { StreamState::Streaming };
                                         let details = ctx.info.as_ref().map(|info| {
-                                            stream_details(info.width, info.height, info.fps, &info.encoder, info.hardware)
+                                            stream_details(info.width, info.height, info.fps, info.bitrate_kbps, &info.encoder, info.hardware)
                                         });
                                         let payload = stream_state_payload(state, details.as_ref());
                                         if send_wrapped(&mut writer, sid, payload).await.is_err() {
@@ -425,6 +435,7 @@ mod manager {
                                         frames_sent = 0;
                                         disconnected_since = None;
                                         loss_streak = 0;
+                                        viewer_settings = StreamSettings::default();
                                         ctx.stats = StatsSnapshot::default();
                                         if pipeline_handle.is_none() {
                                             pipeline_retry_at = Some(Instant::now());
@@ -445,6 +456,7 @@ mod manager {
                                             payload_type = None;
                                             frames_sent = 0;
                                             disconnected_since = None;
+                                            viewer_settings = StreamSettings::default();
                                             ctx.stats = StatsSnapshot::default();
                                             publish(&status_tx, &ctx, false, false, 0);
                                         }
@@ -571,18 +583,29 @@ mod manager {
                             Some(PipelineEvent::Started { width, height, fps, bitrate_kbps, encoder, hardware }) => {
                                 let restarted = ctx.info.as_ref().map_or(true, |prev| {
                                     prev.width != width || prev.height != height
+                                        || prev.fps != fps
                                         || prev.encoder != encoder || prev.hardware != hardware
                                 });
+                                let details_changed = restarted
+                                    || ctx
+                                        .info
+                                        .as_ref()
+                                        .map_or(true, |prev| prev.bitrate_kbps != bitrate_kbps);
                                 let new_info = StartedInfo { width, height, fps, bitrate_kbps, encoder, hardware };
+                                max_bitrate_kbps = auto_bitrate_bps(
+                                    width,
+                                    height,
+                                    fps,
+                                    viewer_settings.prefer_quality,
+                                ) / 1000;
                                 if restarted {
-                                    max_bitrate_kbps = recommended_bitrate(width, height, fps) / 1000;
                                     need_keyframe = true;
-                                    if connected {
-                                        if let Some(sid) = session_id.as_deref() {
-                                            let details = stream_details(width, height, fps, &new_info.encoder, new_info.hardware);
-                                            let state = if ctx.paused { StreamState::Paused } else { StreamState::Streaming };
-                                            let _ = send_wrapped(&mut writer, sid, stream_state_payload(state, Some(&details))).await;
-                                        }
+                                }
+                                if details_changed && connected {
+                                    if let Some(sid) = session_id.as_deref() {
+                                        let details = stream_details(width, height, fps, bitrate_kbps, &new_info.encoder, new_info.hardware);
+                                        let state = if ctx.paused { StreamState::Paused } else { StreamState::Streaming };
+                                        let _ = send_wrapped(&mut writer, sid, stream_state_payload(state, Some(&details))).await;
                                     }
                                 }
                                 ctx.info = Some(new_info);
@@ -657,7 +680,7 @@ mod manager {
                                                 if let Some(sid) = session_id.as_deref() {
                                                     let state = if ctx.paused { StreamState::Paused } else { StreamState::Streaming };
                                                     let details = ctx.info.as_ref().map(|info| {
-                                                        stream_details(info.width, info.height, info.fps, &info.encoder, info.hardware)
+                                                        stream_details(info.width, info.height, info.fps, info.bitrate_kbps, &info.encoder, info.hardware)
                                                     });
                                                     let payload = stream_state_payload(state, details.as_ref());
                                                     if send_wrapped(&mut writer, sid, payload).await.is_err() {
@@ -704,7 +727,33 @@ mod manager {
                                 if connected {
                                     if let Ok(text) = std::str::from_utf8(&message.data) {
                                         if let Ok(value) = serde_json::from_str::<Value>(text) {
-                                            control::handle_control_message(&value);
+                                            if let Some(new_settings) =
+                                                control::parse_stream_settings(&value)
+                                            {
+                                                let changed = new_settings != viewer_settings;
+                                                viewer_settings = new_settings;
+                                                loss_streak = 0;
+                                                if changed {
+                                                    if let Some(info) = ctx.info.as_ref() {
+                                                        max_bitrate_kbps = auto_bitrate_bps(
+                                                            info.width,
+                                                            info.height,
+                                                            info.fps,
+                                                            viewer_settings.prefer_quality,
+                                                        ) / 1000;
+                                                    }
+                                                }
+                                                // Send even when the manager state
+                                                // matches: the long-lived pipeline may
+                                                // still carry settings from a previous
+                                                // viewer session. Equal settings are a
+                                                // no-op inside the pipeline.
+                                                if let Some(handle) = pipeline_handle.as_ref() {
+                                                    handle.apply_settings(viewer_settings);
+                                                }
+                                            } else {
+                                                control::handle_control_message(&value);
+                                            }
                                         }
                                     }
                                 }
@@ -736,13 +785,15 @@ mod manager {
                                 let net = current.net_stats().await;
                                 ctx.stats.rtt_ms = net.rtt_ms;
                                 ctx.stats.available_kbps = net.available_outgoing_kbps;
-                                adapt_bitrate(
-                                    &mut ctx,
-                                    &net,
-                                    &mut loss_streak,
-                                    pipeline_handle.as_ref(),
-                                    max_bitrate_kbps,
-                                );
+                                if viewer_settings.bitrate_bps == 0 {
+                                    adapt_bitrate(
+                                        &mut ctx,
+                                        &net,
+                                        &mut loss_streak,
+                                        pipeline_handle.as_ref(),
+                                        max_bitrate_kbps,
+                                    );
+                                }
                                 publish(&status_tx, &ctx, session_id.is_some(), true, frames_sent);
                             }
                         }
