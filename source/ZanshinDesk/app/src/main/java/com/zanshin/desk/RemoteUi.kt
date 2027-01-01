@@ -4,9 +4,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
-import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -71,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -82,6 +84,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,7 +97,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 
@@ -109,7 +111,7 @@ private class TimerHolder {
 }
 
 private class RemoteRendererHolder {
-    var renderer: SurfaceViewRenderer? = null
+    var renderer: ZanshinSurfaceViewRenderer? = null
     var sink: VideoSink? = null
 }
 
@@ -164,8 +166,30 @@ fun ConnectionScreen(
     val state = session.state
     val connectedState = state as? ConnectionState.Connected
     val connected = connectedState != null
-    val videoWidth = connectedState?.videoWidth
-    val videoHeight = connectedState?.videoHeight
+    var frameWidth by remember { mutableStateOf<Int?>(null) }
+    var frameHeight by remember { mutableStateOf<Int?>(null) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val rendererEvents = remember(mainHandler) {
+        object : RendererCommon.RendererEvents {
+            override fun onFirstFrameRendered() = Unit
+
+            override fun onFrameResolutionChanged(
+                videoWidth: Int,
+                videoHeight: Int,
+                rotation: Int
+            ) {
+                val rotated = rotation == 90 || rotation == 270
+                val width = if (rotated) videoHeight else videoWidth
+                val height = if (rotated) videoWidth else videoHeight
+                mainHandler.post {
+                    frameWidth = width.takeIf { it > 0 }
+                    frameHeight = height.takeIf { it > 0 }
+                }
+            }
+        }
+    }
+    val videoWidth = frameWidth ?: connectedState?.videoWidth
+    val videoHeight = frameHeight ?: connectedState?.videoHeight
     val settings = viewerSettings
 
     var showSettings by remember { mutableStateOf(false) }
@@ -338,6 +362,8 @@ fun ConnectionScreen(
             hudVisible = true
             renderFps = null
             renderTracker.reset()
+            frameWidth = null
+            frameHeight = null
             viewport = ViewportTransform()
         }
     }
@@ -584,19 +610,12 @@ fun ConnectionScreen(
         // --- Видео: SurfaceViewRenderer + аппаратный декодер WebRTC ---
         AndroidView(
             factory = { ctx ->
-                val renderer = SurfaceViewRenderer(ctx).apply {
-                    init(WebRtcEngine.eglContext(ctx), null)
-                    // Все режимы (Fit/Fill/Stretch) рисуем через FIT и
-                    // масштабируем сам View; так Fill/Stretch используют одну
-                    // и ту же карту координат и умеют панорамироваться.
+                val renderer = ZanshinSurfaceViewRenderer(ctx).apply {
+                    init(WebRtcEngine.eglContext(ctx), rendererEvents)
                     setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                     setEnableHardwareScaler(true)
                     setMirror(false)
                     setKeepScreenOn(true)
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
                 }
                 val sink = CountingVideoSink(renderer, renderTracker)
                 renderHolder.renderer = renderer
@@ -606,19 +625,14 @@ fun ConnectionScreen(
             },
             update = { renderer ->
                 renderer.setKeepScreenOn(true)
-                val base = displayBaseScale(
-                    viewSize.width.toFloat(),
-                    viewSize.height.toFloat(),
-                    videoWidth,
-                    videoHeight,
-                    settings.displayMode
-                )
-                // SurfaceView — отдельная поверхность, поэтому масштаб/сдвиг
-                // применяем к самому View (пивот по умолчанию — центр).
-                renderer.scaleX = base.x * viewport.scale
-                renderer.scaleY = base.y * viewport.scale
-                renderer.translationX = viewport.offsetX
-                renderer.translationY = viewport.offsetY
+                val aspect = if (videoWidth != null && videoHeight != null &&
+                    videoWidth > 0 && videoHeight > 0
+                ) {
+                    videoWidth.toFloat() / videoHeight.toFloat()
+                } else {
+                    0f
+                }
+                renderer.setFrameAspect(aspect)
             },
             onRelease = { renderer ->
                 val sink = renderHolder.sink
@@ -627,7 +641,36 @@ fun ConnectionScreen(
                 renderHolder.renderer = null
                 runCatching { renderer.release() }
             },
-            modifier = Modifier.fillMaxSize()
+            // SurfaceView — отдельный слой, который не следует надёжно за
+            // View-масштабом/сдвигом. Поэтому выставляем ему реальные границы
+            // контента: в Fit это прямоугольник с чёрными полями, в Fill/зуме
+            // он больше экрана и обрезается экраном, в Stretch — во весь экран.
+            modifier = Modifier.layout { measurable, constraints ->
+                val maxWidth = constraints.maxWidth
+                val maxHeight = constraints.maxHeight
+                if (maxWidth <= 0 || maxHeight <= 0) {
+                    val placeable = measurable.measure(constraints)
+                    return@layout layout(placeable.width, placeable.height) {
+                        placeable.place(0, 0)
+                    }
+                }
+                val viewportRect = displayViewportRect(
+                    maxWidth.toFloat(),
+                    maxHeight.toFloat(),
+                    videoWidth,
+                    videoHeight,
+                    viewport,
+                    settings.displayMode
+                )
+                val width = viewportRect.width.roundToInt().coerceAtLeast(1)
+                val height = viewportRect.height.roundToInt().coerceAtLeast(1)
+                val left = viewportRect.left.roundToInt()
+                val top = viewportRect.top.roundToInt()
+                val placeable = measurable.measure(Constraints.fixed(width, height))
+                layout(maxWidth, maxHeight) {
+                    placeable.place(left, top)
+                }
+            }
         )
 
         // --- Сенсорный слой: жесты управления поверх видео ---

@@ -198,6 +198,57 @@ class ViewerInteractionTest {
     }
 
     @Test
+    fun displayViewportRectMatchesDisplayModesZoomAndPan() {
+        // 16:9 desktop in a 2400x1000 landscape view: Fit is pillarboxed.
+        val fit = displayViewportRect(
+            2400f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Fit
+        )
+        assertEquals(1000f * 16f / 9f, fit.width, 0.01f)
+        assertEquals(1000f, fit.height, 0.01f)
+        assertEquals((2400f - fit.width) / 2f, fit.left, 0.01f)
+        assertEquals(0f, fit.top, 0.01f)
+
+        // Fill overflows the view vertically and is centered.
+        val fill = displayViewportRect(
+            2400f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Fill
+        )
+        assertEquals(2400f, fill.width, 0.01f)
+        assertEquals(1350f, fill.height, 0.01f)
+        assertEquals(0f, fill.left, 0.01f)
+        assertEquals(-175f, fill.top, 0.01f)
+
+        // Stretch maps the whole frame onto the whole view.
+        val stretch = displayViewportRect(
+            2400f, 1000f, 1920, 1080, ViewportTransform(), DisplayMode.Stretch
+        )
+        assertEquals(0f, stretch.left, 0.01f)
+        assertEquals(0f, stretch.top, 0.01f)
+        assertEquals(2400f, stretch.width, 0.01f)
+        assertEquals(1000f, stretch.height, 0.01f)
+
+        // Zoom/pan scales around the view center and shifts by the viewport offset.
+        val zoomed = displayViewportRect(
+            2400f, 1000f, 1920, 1080,
+            ViewportTransform(scale = 2f, offsetX = 100f, offsetY = -50f),
+            DisplayMode.Fit
+        )
+        assertEquals(fit.width * 2f, zoomed.width, 0.01f)
+        assertEquals(fit.height * 2f, zoomed.height, 0.01f)
+        assertEquals(1200f + 100f - fit.width, zoomed.left, 0.01f)
+        assertEquals(500f - 50f - fit.height, zoomed.top, 0.01f)
+
+        // The laid-out rect corners map back to normalized desktop corners.
+        val topLeft = mapTouchToNormalizedWithViewport(
+            zoomed.left, zoomed.top, 2400f, 1000f, 1920, 1080,
+            ViewportTransform(scale = 2f, offsetX = 100f, offsetY = -50f),
+            DisplayMode.Fit
+        )
+        assertNotNull(topLeft)
+        assertEquals(0f, topLeft!!.x, 0.001f)
+        assertEquals(0f, topLeft.y, 0.001f)
+    }
+
+    @Test
     fun parsesHardwareAndTargetBitrateInStreamState() {
         val message = parseSignalMessage(
             """{"type":"stream_state","state":"streaming","width":1920,"height":1080,"fps":60,"bitrate_kbps":9000,"encoder":"NVENC H.264","hardware":true}"""

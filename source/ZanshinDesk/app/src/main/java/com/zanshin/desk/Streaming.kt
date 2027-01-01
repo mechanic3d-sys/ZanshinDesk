@@ -472,9 +472,34 @@ fun displayContentRect(
 }
 
 /**
+ * Rect in view pixels where the video is actually laid out after the display
+ * mode and viewport zoom/pan. The SurfaceView must be sized/positioned to this
+ * rect; scaling a full-screen SurfaceView only rescales its already-cropped
+ * EGL surface and cannot restore Fit letterboxing.
+ */
+fun displayViewportRect(
+    viewWidth: Float,
+    viewHeight: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    viewport: ViewportTransform,
+    displayMode: DisplayMode = DisplayMode.Fit
+): FitRect {
+    if (viewWidth <= 0f || viewHeight <= 0f) return FitRect(0f, 0f, 0f, 0f)
+    val content = displayContentRect(viewWidth, viewHeight, videoWidth, videoHeight, displayMode)
+    if (content.width <= 0f || content.height <= 0f) return FitRect(0f, 0f, 0f, 0f)
+    val scale = viewport.scale.coerceIn(1f, 3f)
+    val width = content.width * scale
+    val height = content.height * scale
+    val centerX = viewWidth / 2f + viewport.offsetX
+    val centerY = viewHeight / 2f + viewport.offsetY
+    return FitRect(centerX - width / 2f, centerY - height / 2f, width, height)
+}
+
+/**
  * Extra scale applied to the FIT-rendered SurfaceView to obtain Fill/Stretch.
- * SurfaceViewRenderer always uses SCALE_ASPECT_FIT; scaling the View keeps a
- * single rendering path and lets Fill/Stretch reuse the same touch mapping.
+ * Kept for geometry tests; the renderer itself now sizes the SurfaceView to
+ * [displayViewportRect].
  */
 fun displayBaseScale(
     viewWidth: Float,
